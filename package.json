@@ -1,6 +1,6 @@
 {
   "name": "blood-vortex",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Standalone Vortex columnar file reader & streaming writer in Blood, compiled to freestanding WebAssembly",
   "license": "Apache-2.0",
   "type": "module",
@@ -13,7 +13,8 @@
       "types": "./dist/blood-vortex.d.ts",
       "import": "./dist/blood-vortex.js"
     },
-    "./wasm": "./dist/blood-vortex.wasm"
+    "./wasm": "./dist/blood-vortex.wasm",
+    "./blood-vortex.wasm": "./dist/blood-vortex.wasm"
   },
   "files": [
     "dist/",
