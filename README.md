@@ -77,7 +77,8 @@ A standalone, zero-dependency [Vortex](https://vortex.dev/) v1 columnar file rea
 - [x] Spec-compliant Vortex v1 file writer (`VortexWriter.new` → `write_chunk` or zero-copy packed column writers `write_col_*` + `commit_chunk` → `finish`)
 - [x] Emits `vortex.constant` (nulls, booleans, ints, strings, direct constant timestamps), `vortex.sparse` (mostly-null numeric & string columns), `vortex.runend` (including nullable runs), `fastlanes.for` + `fastlanes.bitpacked`, `vortex.dict` (`u8` ≤256 & `u16` ≤65,535 codes, with optional `vortex.runend` codes & `vortex.zstd` values), `vortex.zstd` (high-cardinality UTF-8), `vortex.varbinview` (16-byte aligned views), `vortex.primitive`, `vortex.bool` (+ validity children), `vortex.timestamp[ms]` / `vortex.timestamp[ms, tz=UTC]` Extensions, and `PostscriptMetadata`
 - [x] Validated round-trip against official `vx inspect` and Python `vortex-data` (`vortex.open().to_arrow()`)
-- [ ] FSST / ALP writer encoders and `zones_0` statistics emission
+- [x] `vortex.zoned` (`zones_0`) per-zone min/max/bounded-min/bounded-max/null-count statistics emission (`DEFAULT_ZONE_LEN = 8192`, configurable via `VortexWriter.with_zone_len`), validated against both `blood-vortex` pruning and official Rust `vortex-data` pushdown
+- [ ] FSST / ALP writer encoders
 
 ### WebAssembly & TypeScript sans-I/O Range API (`src/main.blood`, `js/blood-vortex.ts`)
 - [x] Exports: `vb_version`, `vb_inspect`, `vb_inspect_tail`, `vb_read_json`, `vb_read_col_i64`, `vb_read_col_i64_valid`, `vb_read_col_f64`, `vb_read_col_dict_str`, `vb_projection_bytes`, `vb_decode_projection`, `vb_plan_col_chunks`, `vb_plan_col_zones`, `vb_decode_zone_map`, `vb_decode_flat_i64_valid`, `vb_decode_flat_bool_valid`, `vb_decode_flat_dict_str`, `vb_decode_flat_str_raw`, `vb_decode_dict_codes_u32`

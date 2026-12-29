@@ -526,7 +526,8 @@ test "parse self-contained vortex file" {
     assert meta.version == 1
     assert meta.layout.row_count == 4
     assert meta.layout.encoding == "vortex.struct"
-    assert meta.footer.segment_specs.len() == 4
+    assert meta.footer.segment_specs.len() == 8 // 4 data segments + 4 zones_0 segments
+    assert meta.layout.children[0].encoding == "vortex.zoned"
 
     let DType.Struct { names, dtypes, .. } = meta.dtype else {
         assert false
