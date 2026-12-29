@@ -1,0 +1,912 @@
+namespace blood_vortex
+
+priv fn copy_to_out(src: [u8], mut out: [u8]) -> i32 {
+    if src.len() > out.len() {
+        return -2
+    }
+    for i in 0..src.len() {
+        out[i] = src[i]
+    }
+    src.len().to_i32()
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34) // '"'
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34 {
+            b.push_str("\\\"")
+        } else if ch == 92 {
+            b.push_str("\\\\")
+        } else if ch == 8 {
+            b.push_str("\\b")
+        } else if ch == 12 {
+            b.push_str("\\f")
+        } else if ch == 10 {
+            b.push_str("\\n")
+        } else if ch == 13 {
+            b.push_str("\\r")
+        } else if ch == 9 {
+            b.push_str("\\t")
+        } else if ch < 32 {
+            b.push_str("\\u00")
+            b.push_hex(ch.to_u64(), 2, std.enc.Case.Lower)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(34)
+}
+
+priv fn first_array_encoding(
+    file: [u8],
+    footer: blood_vortex.format.Footer,
+    layout: blood_vortex.format.Layout,
+) -> str {
+    if layout.encoding == "vortex.flat" && !layout.segments.is_empty() {
+        let seg_id = layout.segments[0].to_u64()
+        if seg_id < footer.segment_specs.len() {
+            let spec = footer.segment_specs[seg_id]
+            let end = spec.offset + spec.length.to_u64()
+            if end <= file.len() {
+                let seg = file[spec.offset..end]
+                return try {
+                    let arr = blood_vortex.format.parse_serialized_array(seg, footer.array_specs)?
+                    arr.root.encoding
+                } catch {
+                    blood_vortex.fb.ParseError.Truncated { .. }
+                    | blood_vortex.fb.ParseError.Invalid { .. }
+                    | blood_vortex.fb.ParseError.Unsupported { .. } => "unknown"
+                }
+            }
+        }
+    }
+    if !layout.children.is_empty() {
+        return first_array_encoding(file, footer, layout.children[0])
+    }
+    layout.encoding.clone()
+}
+
+pub fn inspect_to_json(data: [u8]) -> std.bytes.Bytes fails { blood_vortex.fb.ParseError } {
+    let meta = blood_vortex.format.parse_vortex_meta(data)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":")
+    out.push_u64(meta.version.to_u64())
+    out.push_str(",\"rows\":")
+    out.push_u64(meta.layout.row_count)
+    out.push_str(",\"segments\":")
+    out.push_u64(meta.footer.segment_specs.len())
+    out.push_str(",\"layout\":")
+    push_json_str(mut out, meta.layout.encoding)
+    out.push_str(",\"columns\":[")
+
+    if meta.dtype is blood_vortex.format.DType.Struct { names, dtypes, .. } {
+        for i in 0..names.len() {
+            if i > 0 { out.push_byte(44) }
+            out.push_str("{\"name\":")
+            push_json_str(mut out, names[i])
+            out.push_str(",\"dtype\":")
+            push_json_str(mut out, dtypes[i].label())
+            if i < meta.layout.children.len() {
+                out.push_str(",\"layout\":")
+                push_json_str(mut out, meta.layout.children[i].encoding)
+                out.push_str(",\"encoding\":")
+                push_json_str(mut out, first_array_encoding(data, meta.footer, meta.layout.children[i]))
+            }
+            out.push_byte(125)
+        }
+    }
+    out.push_str("]}")
+    move out
+}
+
+priv fn push_column_json(mut out: std.bytes.Bytes, col: blood_vortex.decode.ColumnData) {
+    out.push_byte(91) // '['
+    match col {
+        .Int64 { values, valid } => {
+            for i in 0..values.len() {
+                if i > 0 { out.push_byte(44) }
+                if !valid.is_empty() && !valid[i] {
+                    out.push_str("null")
+                } else {
+                    out.push_i64(values[i])
+                }
+            }
+        }
+        .UInt64 { values, valid } => {
+            for i in 0..values.len() {
+                if i > 0 { out.push_byte(44) }
+                if !valid.is_empty() && !valid[i] {
+                    out.push_str("null")
+                } else {
+                    out.push_u64(values[i])
+                }
+            }
+        }
+        .Float64 { values, valid } => {
+            for i in 0..values.len() {
+                if i > 0 { out.push_byte(44) }
+                if !valid.is_empty() && !valid[i] {
+                    out.push_str("null")
+                } else {
+                    let v = values[i]
+                    if std.f64.is_finite(v) {
+                        out.push_str("${v}")
+                    } else {
+                        out.push_str("null")
+                    }
+                }
+            }
+        }
+        .Bool { values, valid } => {
+            for i in 0..values.len() {
+                if i > 0 { out.push_byte(44) }
+                if !valid.is_empty() && !valid[i] {
+                    out.push_str("null")
+                } else if values[i] {
+                    out.push_str("true")
+                } else {
+                    out.push_str("false")
+                }
+            }
+        }
+        .Str { values, valid } => {
+            for i in 0..values.len() {
+                if i > 0 { out.push_byte(44) }
+                if !valid.is_empty() && !valid[i] {
+                    out.push_str("null")
+                } else {
+                    push_json_str(mut out, values[i])
+                }
+            }
+        }
+    }
+    out.push_byte(93) // ']'
+}
+
+pub fn read_table_to_json(data: [u8]) -> std.bytes.Bytes fails { blood_vortex.fb.ParseError } {
+    let meta = blood_vortex.format.parse_vortex_meta(data)?
+    let blood_vortex.format.DType.Struct { names, dtypes, .. } = meta.dtype else {
+        fail blood_vortex.fb.ParseError.Unsupported { msg: "root dtype must be Struct" }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"rows\":")
+    out.push_u64(meta.layout.row_count)
+    out.push_str(",\"columns\":{")
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(44) }
+        push_json_str(mut out, names[i])
+        out.push_byte(58)
+        try {
+            let col = blood_vortex.decode.decode_column_layout(
+                data, meta.footer, meta.layout.children[i], dtypes[i],
+            )?
+            push_column_json(mut out, col)
+        } catch {
+            blood_vortex.fb.ParseError.Unsupported { msg } => {
+                out.push_str("{\"unsupported\":")
+                push_json_str(mut out, msg)
+                out.push_byte(125)
+            }
+            blood_vortex.fb.ParseError.Invalid { msg } => {
+                out.push_str("{\"error\":")
+                push_json_str(mut out, msg)
+                out.push_byte(125)
+            }
+            blood_vortex.fb.ParseError.Truncated { at } => {
+                out.push_str("{\"error\":\"truncated at ${at}\"}")
+            }
+        }
+    }
+    out.push_str("}}")
+    move out
+}
+
+@export("vb_version")
+pub fn vb_version() -> u32 {
+    1
+}
+
+@export("vb_inspect")
+pub fn vb_inspect(data: [u8], mut out: [u8]) -> i32 {
+    try {
+        let json = inspect_to_json(data)?
+        copy_to_out(json.view_of(), mut out)
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+@export("vb_read_json")
+pub fn vb_read_json(data: [u8], mut out: [u8]) -> i32 {
+    try {
+        let json = read_table_to_json(data)?
+        copy_to_out(json.view_of(), mut out)
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+@export("vb_read_col_i64")
+pub fn vb_read_col_i64(data: [u8], col_idx: u32, mut out: [i64]) -> i32 {
+    try {
+        let meta = blood_vortex.format.parse_vortex_meta(data)?
+        let blood_vortex.format.DType.Struct { dtypes, .. } = meta.dtype else {
+            return -1
+        }
+        let idx = col_idx.to_u64()
+        if idx >= dtypes.len() || idx >= meta.layout.children.len() {
+            return -1
+        }
+        let col = blood_vortex.decode.decode_column_layout(
+            data, meta.footer, meta.layout.children[idx], dtypes[idx],
+        )?
+        let vals = col.as_i64_vec()?
+        if vals.len() > out.len() {
+            return -2
+        }
+        for i in 0..vals.len() {
+            out[i] = vals[i]
+        }
+        vals.len().to_i32()
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+@export("vb_read_col_i64_valid")
+pub fn vb_read_col_i64_valid(
+    data: [u8],
+    col_idx: u32,
+    mut out_vals: [i64],
+    mut out_valid: [u8],
+) -> i32 {
+    try {
+        let meta = blood_vortex.format.parse_vortex_meta(data)?
+        let blood_vortex.format.DType.Struct { dtypes, .. } = meta.dtype else {
+            return -1
+        }
+        let idx = col_idx.to_u64()
+        if idx >= dtypes.len() || idx >= meta.layout.children.len() {
+            return -1
+        }
+        let col = blood_vortex.decode.decode_column_layout(
+            data, meta.footer, meta.layout.children[idx], dtypes[idx],
+        )?
+        let vals = col.as_i64_vec()?
+        let valid = col.valid_mask()
+        if vals.len() > out_vals.len() || vals.len() > out_valid.len() {
+            return -2
+        }
+        for i in 0..vals.len() {
+            out_vals[i] = vals[i]
+        }
+        if !valid.is_empty() {
+            if valid.len() != vals.len() { return -1 }
+            for i in 0..valid.len() {
+                out_valid[i] = if valid[i] { 1 } else { 0 }
+            }
+        } else {
+            for i in 0..vals.len() {
+                out_valid[i] = 1
+            }
+        }
+        vals.len().to_i32()
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+/// Decodes a string column into dictionary-encoded form for fast WASM -> JS transfer:
+/// - `out_codes[i]` = dictionary index (or `0xFFFF_FFFF` for null)
+/// - `out_dict` = `[u32_le n_unique][u32_le len_0][utf8_0]...[u32_le len_k][utf8_k]`
+/// Returns the number of bytes written to `out_dict` (>= 0), or negative on error (-2 = dict buffer too small).
+@export("vb_read_col_dict_str")
+pub fn vb_read_col_dict_str(
+    data: [u8],
+    col_idx: u32,
+    mut out_codes: [u32],
+    mut out_dict: [u8],
+) -> i32 {
+    try {
+        let meta = blood_vortex.format.parse_vortex_meta(data)?
+        let blood_vortex.format.DType.Struct { dtypes, .. } = meta.dtype else {
+            return -1
+        }
+        let idx = col_idx.to_u64()
+        if idx >= dtypes.len() || idx >= meta.layout.children.len() {
+            return -1
+        }
+        let col = blood_vortex.decode.decode_column_layout(
+            data, meta.footer, meta.layout.children[idx], dtypes[idx],
+        )?
+        let blood_vortex.decode.ColumnData.Str { values, valid } = col else {
+            return -1
+        }
+        if values.len() > out_codes.len() {
+            return -2
+        }
+
+        let seen = Map.new<str, u32>()
+        let unique: Vec<str> = []
+        let null_code: u32 = 0xFFFF_FFFF
+
+        for i in 0..values.len() {
+            if !valid.is_empty() && !valid[i] {
+                out_codes[i] = null_code
+            } else {
+                let s = values[i]
+                match seen.lookup(s) {
+                    .Some(code) => { out_codes[i] = code }
+                    .None => {
+                        let code = unique.len().to_u32()
+                        seen.insert(s.clone(), code)
+                        unique.push(s.clone())
+                        out_codes[i] = code
+                    }
+                }
+            }
+        }
+
+        let buf = std.bytes.Bytes.new()
+        buf.push_u32_le(unique.len().to_u32())
+        for u in unique {
+            buf.push_u32_le(u.len().to_u32())
+            buf.push_str(u)
+        }
+        copy_to_out(buf.view_of(), mut out_dict)
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+@export("vb_read_col_f64")
+pub fn vb_read_col_f64(data: [u8], col_idx: u32, mut out: [f64]) -> i32 {
+    try {
+        let meta = blood_vortex.format.parse_vortex_meta(data)?
+        let blood_vortex.format.DType.Struct { dtypes, .. } = meta.dtype else {
+            return -1
+        }
+        let idx = col_idx.to_u64()
+        if idx >= dtypes.len() || idx >= meta.layout.children.len() {
+            return -1
+        }
+        let col = blood_vortex.decode.decode_column_layout(
+            data, meta.footer, meta.layout.children[idx], dtypes[idx],
+        )?
+        let blood_vortex.decode.ColumnData.Float64 { values, .. } = col else {
+            return -1
+        }
+        if values.len() > out.len() {
+            return -2
+        }
+        for i in 0..values.len() {
+            out[i] = values[i]
+        }
+        values.len().to_i32()
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+priv fn layout_data_bytes(
+    footer: blood_vortex.format.Footer,
+    layout: blood_vortex.format.Layout,
+) -> u64 {
+    if layout.encoding == "vortex.flat" {
+        let sum: u64 = 0
+        for s in layout.segments {
+            let idx = s.to_u64()
+            if idx < footer.segment_specs.len() {
+                sum = sum + footer.segment_specs[idx].length.to_u64()
+            }
+        }
+        return sum
+    }
+    if layout.encoding == "vortex.zoned.v2" || layout.encoding == "vortex.zoned" || layout.encoding == "vortex.stats" {
+        if !layout.children.is_empty() {
+            return layout_data_bytes(footer, layout.children[0])
+        }
+        return 0
+    }
+    let total: u64 = 0
+    for ch in layout.children {
+        total = total + layout_data_bytes(footer, ch)
+    }
+    total
+}
+
+@export("vb_projection_bytes")
+pub fn vb_projection_bytes(data: [u8], col_indices: [u32]) -> u64 {
+    try {
+        let meta = blood_vortex.format.parse_vortex_meta(data)?
+        let total: u64 = 0
+        for ci in col_indices {
+            let idx = ci.to_u64()
+            if idx < meta.layout.children.len() {
+                total = total + layout_data_bytes(meta.footer, meta.layout.children[idx])
+            }
+        }
+        total
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => 0
+    }
+}
+
+@export("vb_decode_projection")
+pub fn vb_decode_projection(data: [u8], col_indices: [u32]) -> i32 {
+    try {
+        let meta = blood_vortex.format.parse_vortex_meta(data)?
+        let blood_vortex.format.DType.Struct { dtypes, .. } = meta.dtype else {
+            return -1
+        }
+        let decoded_rows: u64 = 0
+        for ci in col_indices {
+            let idx = ci.to_u64()
+            if idx >= dtypes.len() || idx >= meta.layout.children.len() {
+                return -1
+            }
+            let col = blood_vortex.decode.decode_column_layout(
+                data, meta.footer, meta.layout.children[idx], dtypes[idx],
+            )?
+            decoded_rows = decoded_rows + col.len()
+        }
+        decoded_rows.to_i32()
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+// ============================================================================
+// Sans-I/O Range API (operates on tail bytes + individual fetched segments)
+// ============================================================================
+
+priv fn emit_flat_chunks_json(
+    footer: blood_vortex.format.Footer,
+    layout: blood_vortex.format.Layout,
+    cur_row: u64,
+    row_start: u64,
+    row_end: u64,
+    mut out: std.bytes.Bytes,
+    mut count: u64,
+) fails { blood_vortex.fb.ParseError } {
+    if row_start >= row_end {
+        return
+    }
+    let chunk_end = cur_row + layout.row_count
+    if chunk_end <= row_start || cur_row >= row_end {
+        return
+    }
+    if layout.encoding == "vortex.flat" {
+        if layout.segments.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.flat layout missing segment" }
+        }
+        let sid = layout.segments[0].to_u64()
+        if sid >= footer.segment_specs.len() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "segment id out of bounds" }
+        }
+        let sp = footer.segment_specs[sid]
+        if count > 0 { out.push_byte(44) }
+        out.push_str("{\"kind\":\"flat\",\"offset\":")
+        out.push_u64(sp.offset)
+        out.push_str(",\"len\":")
+        out.push_u64(sp.length.to_u64())
+        out.push_str(",\"rows\":")
+        out.push_u64(layout.row_count)
+        out.push_str(",\"rowOffset\":")
+        out.push_u64(cur_row)
+        out.push_byte(125)
+        count = count + 1
+        return
+    }
+    if layout.encoding == "vortex.zoned.v2" || layout.encoding == "vortex.zoned" || layout.encoding == "vortex.stats" {
+        if layout.children.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "zoned layout missing data child" }
+        }
+        emit_flat_chunks_json(footer, layout.children[0], cur_row, row_start, row_end, mut out, mut count)?
+        return
+    }
+    if layout.encoding == "vortex.dict" {
+        if layout.children.len() < 2 {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.dict layout missing children" }
+        }
+        let c = blood_vortex.fb.ProtoCursor.new()
+        let codes_pt: u64 = 0
+        loop {
+            match c.next_tag(layout.metadata)? {
+                .None => break,
+                .Some((1, 0)) => { codes_pt = c.read_varint(layout.metadata)? }
+                .Some((_, w)) => c.skip_field(layout.metadata, w)?
+            }
+        }
+        let _ = blood_vortex.format.ptype_from_u8(codes_pt.to_u8())?
+        if count > 0 { out.push_byte(44) }
+        out.push_str("{\"kind\":\"dict\",\"codesPtype\":")
+        out.push_u64(codes_pt)
+        out.push_str(",\"values\":[")
+        let vc: u64 = 0
+        emit_flat_chunks_json(footer, layout.children[0], 0, 0, layout.children[0].row_count, mut out, mut vc)?
+        out.push_str("],\"codes\":[")
+        let cc: u64 = 0
+        emit_flat_chunks_json(footer, layout.children[1], cur_row, row_start, row_end, mut out, mut cc)?
+        out.push_str("]}")
+        count = count + 1
+        return
+    }
+    if layout.encoding == "vortex.chunked" {
+        let off = cur_row
+        for ch in layout.children {
+            emit_flat_chunks_json(footer, ch, off, row_start, row_end, mut out, mut count)?
+            off = off + ch.row_count
+        }
+        return
+    }
+    fail blood_vortex.fb.ParseError.Unsupported { msg: "unsupported layout encoding in planner: ${layout.encoding}" }
+}
+
+@export("vb_plan_col_chunks")
+pub fn vb_plan_col_chunks(
+    tail: [u8],
+    file_len: u64,
+    col_idx: u32,
+    row_start: u64,
+    row_end: u64,
+    mut out_json: [u8],
+) -> i32 {
+    if row_start > row_end {
+        return -1
+    }
+    try {
+        let meta = blood_vortex.format.parse_vortex_meta_from_tail(tail, file_len)?
+        let idx = col_idx.to_u64()
+        if idx >= meta.layout.children.len() {
+            return -1
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_byte(91)
+        let count: u64 = 0
+        emit_flat_chunks_json(meta.footer, meta.layout.children[idx], 0, row_start, row_end, mut out, mut count)?
+        out.push_byte(93)
+        copy_to_out(out.view_of(), mut out_json)
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+@export("vb_inspect_tail")
+pub fn vb_inspect_tail(tail: [u8], file_len: u64, mut out: [u8]) -> i32 {
+    try {
+        let meta = blood_vortex.format.parse_vortex_meta_from_tail(tail, file_len)?
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"version\":")
+        buf.push_u64(meta.version.to_u64())
+        buf.push_str(",\"rows\":")
+        buf.push_u64(meta.layout.row_count)
+        buf.push_str(",\"segments\":")
+        buf.push_u64(meta.footer.segment_specs.len())
+        buf.push_str(",\"layout\":")
+        push_json_str(mut buf, meta.layout.encoding)
+        buf.push_str(",\"columns\":[")
+        if meta.dtype is blood_vortex.format.DType.Struct { names, dtypes, .. } {
+            for i in 0..names.len() {
+                if i > 0 { buf.push_byte(44) }
+                buf.push_str("{\"name\":")
+                push_json_str(mut buf, names[i])
+                buf.push_str(",\"dtype\":")
+                push_json_str(mut buf, dtypes[i].label())
+                buf.push_byte(125)
+            }
+        }
+        buf.push_str("]}")
+        copy_to_out(buf.view_of(), mut out)
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+@export("vb_decode_flat_i64_valid")
+pub fn vb_decode_flat_i64_valid(
+    tail: [u8],
+    file_len: u64,
+    col_idx: u32,
+    seg: [u8],
+    rows: u64,
+    slice_start: u64,
+    slice_len: u64,
+    mut out_vals: [i64],
+    mut out_valid: [u8],
+) -> i32 {
+    if slice_start + slice_len > rows { return -1 }
+    if slice_len > out_vals.len() || slice_len > out_valid.len() { return -2 }
+    try {
+        let ctx = blood_vortex.format.parse_decode_context_from_tail(tail, file_len)?
+        let blood_vortex.format.DType.Struct { dtypes, .. } = ctx.dtype else {
+            return -1
+        }
+        let idx = col_idx.to_u64()
+        if idx >= dtypes.len() { return -1 }
+        let arr = blood_vortex.format.parse_serialized_array(seg, ctx.array_specs)?
+        // Fast path: constant segments cover up to 20M+ rows; only materialize `slice_len`.
+        let is_const = arr.root.encoding == "vortex.constant"
+        let decode_len = if is_const { slice_len } else { rows }
+        let src_off = if is_const { 0u64 } else { slice_start }
+        let col = blood_vortex.decode.decode_node(seg, arr, arr.root, dtypes[idx], decode_len)?
+        let vals = col.as_i64_vec()?
+        let valid = col.valid_mask()
+        if vals.len() != decode_len { return -1 }
+        for i in 0..slice_len {
+            out_vals[i] = vals[src_off + i]
+        }
+        if !valid.is_empty() {
+            if valid.len() != decode_len { return -1 }
+            for i in 0..slice_len {
+                out_valid[i] = if valid[src_off + i] { 1 } else { 0 }
+            }
+        } else {
+            for i in 0..slice_len {
+                out_valid[i] = 1
+            }
+        }
+        slice_len.to_i32()
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+@export("vb_decode_flat_bool_valid")
+pub fn vb_decode_flat_bool_valid(
+    tail: [u8],
+    file_len: u64,
+    col_idx: u32,
+    seg: [u8],
+    rows: u64,
+    slice_start: u64,
+    slice_len: u64,
+    mut out_vals: [u8],
+    mut out_valid: [u8],
+) -> i32 {
+    if slice_start + slice_len > rows { return -1 }
+    if slice_len > out_vals.len() || slice_len > out_valid.len() { return -2 }
+    try {
+        let ctx = blood_vortex.format.parse_decode_context_from_tail(tail, file_len)?
+        let blood_vortex.format.DType.Struct { dtypes, .. } = ctx.dtype else {
+            return -1
+        }
+        let idx = col_idx.to_u64()
+        if idx >= dtypes.len() { return -1 }
+        let arr = blood_vortex.format.parse_serialized_array(seg, ctx.array_specs)?
+        let is_const = arr.root.encoding == "vortex.constant"
+        let decode_len = if is_const { slice_len } else { rows }
+        let src_off = if is_const { 0u64 } else { slice_start }
+        let col = blood_vortex.decode.decode_node(seg, arr, arr.root, dtypes[idx], decode_len)?
+        let blood_vortex.decode.ColumnData.Bool { values, valid } = col else {
+            return -1
+        }
+        if values.len() != decode_len { return -1 }
+        for i in 0..slice_len {
+            out_vals[i] = if values[src_off + i] { 1 } else { 0 }
+        }
+        if !valid.is_empty() {
+            if valid.len() != decode_len { return -1 }
+            for i in 0..slice_len {
+                out_valid[i] = if valid[src_off + i] { 1 } else { 0 }
+            }
+        } else {
+            for i in 0..slice_len {
+                out_valid[i] = 1
+            }
+        }
+        slice_len.to_i32()
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+/// Decodes a flat string segment preserving exact positional order (including duplicates and nulls):
+/// `[u32_le n][u32_le len_0 (or 0xFFFF_FFFF for null)][utf8_0]...`
+@export("vb_decode_flat_str_raw")
+pub fn vb_decode_flat_str_raw(
+    tail: [u8],
+    file_len: u64,
+    col_idx: u32,
+    seg: [u8],
+    rows: u64,
+    mut out_buf: [u8],
+) -> i32 {
+    try {
+        let ctx = blood_vortex.format.parse_decode_context_from_tail(tail, file_len)?
+        let blood_vortex.format.DType.Struct { dtypes, .. } = ctx.dtype else {
+            return -1
+        }
+        let idx = col_idx.to_u64()
+        if idx >= dtypes.len() { return -1 }
+        let arr = blood_vortex.format.parse_serialized_array(seg, ctx.array_specs)?
+        let col = blood_vortex.decode.decode_node(seg, arr, arr.root, dtypes[idx], rows)?
+        let blood_vortex.decode.ColumnData.Str { values, valid } = col else {
+            return -1
+        }
+        if values.len() != rows { return -1 }
+        let buf = std.bytes.Bytes.new()
+        buf.push_u32_le(values.len().to_u32())
+        let null_len: u32 = 0xFFFF_FFFF
+        for i in 0..values.len() {
+            if !valid.is_empty() && !valid[i] {
+                buf.push_u32_le(null_len)
+            } else {
+                buf.push_u32_le(values[i].len().to_u32())
+                buf.push_str(values[i])
+            }
+        }
+        copy_to_out(buf.view_of(), mut out_buf)
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+@export("vb_decode_flat_dict_str")
+pub fn vb_decode_flat_dict_str(
+    tail: [u8],
+    file_len: u64,
+    col_idx: u32,
+    seg: [u8],
+    rows: u64,
+    slice_start: u64,
+    slice_len: u64,
+    mut out_codes: [u32],
+    mut out_dict: [u8],
+) -> i32 {
+    if slice_start + slice_len > rows { return -1 }
+    if slice_len > out_codes.len() { return -2 }
+    try {
+        let ctx = blood_vortex.format.parse_decode_context_from_tail(tail, file_len)?
+        let blood_vortex.format.DType.Struct { dtypes, .. } = ctx.dtype else {
+            return -1
+        }
+        let idx = col_idx.to_u64()
+        if idx >= dtypes.len() { return -1 }
+        let arr = blood_vortex.format.parse_serialized_array(seg, ctx.array_specs)?
+        let is_const = arr.root.encoding == "vortex.constant"
+        let decode_len = if is_const { 1u64 } else { rows }
+        let col = blood_vortex.decode.decode_node(seg, arr, arr.root, dtypes[idx], decode_len)?
+        let blood_vortex.decode.ColumnData.Str { values, valid } = col else {
+            return -1
+        }
+        if values.len() != decode_len { return -1 }
+
+        let buf = std.bytes.Bytes.new()
+        let null_code: u32 = 0xFFFF_FFFF
+        if is_const {
+            if !valid.is_empty() && !valid[0] {
+                for i in 0..slice_len { out_codes[i] = null_code }
+                buf.push_u32_le(0)
+            } else {
+                for i in 0..slice_len { out_codes[i] = 0 }
+                buf.push_u32_le(1)
+                buf.push_u32_le(values[0].len().to_u32())
+                buf.push_str(values[0])
+            }
+            return copy_to_out(buf.view_of(), mut out_dict)
+        }
+
+        let seen = Map.new<str, u32>()
+        let unique: Vec<str> = []
+        for i in 0..slice_len {
+            let src_i = slice_start + i
+            if !valid.is_empty() && !valid[src_i] {
+                out_codes[i] = null_code
+            } else {
+                let s = values[src_i]
+                match seen.lookup(s) {
+                    .Some(code) => { out_codes[i] = code }
+                    .None => {
+                        let code = unique.len().to_u32()
+                        seen.insert(s.clone(), code)
+                        unique.push(s.clone())
+                        out_codes[i] = code
+                    }
+                }
+            }
+        }
+        buf.push_u32_le(unique.len().to_u32())
+        for u in unique {
+            buf.push_u32_le(u.len().to_u32())
+            buf.push_str(u)
+        }
+        copy_to_out(buf.view_of(), mut out_dict)
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+@export("vb_decode_dict_codes_u32")
+pub fn vb_decode_dict_codes_u32(
+    tail: [u8],
+    file_len: u64,
+    codes_ptype: u8,
+    seg: [u8],
+    rows: u64,
+    mut out_codes: [u32],
+) -> i32 {
+    try {
+        let ctx = blood_vortex.format.parse_decode_context_from_tail(tail, file_len)?
+        let pt = blood_vortex.format.ptype_from_u8(codes_ptype)?
+        let arr = blood_vortex.format.parse_serialized_array(seg, ctx.array_specs)?
+        let col = blood_vortex.decode.decode_node(
+            seg, arr, arr.root,
+            blood_vortex.format.DType.Primitive { ptype: pt, nullable: true },
+            rows,
+        )?
+        let vals = col.as_u64_vec()?
+        let valid = col.valid_mask()
+        if vals.len() != rows { return -1 }
+        if vals.len() > out_codes.len() { return -2 }
+        let null_code: u32 = 0xFFFF_FFFF
+        for i in 0..vals.len() {
+            if !valid.is_empty() && !valid[i] {
+                out_codes[i] = null_code
+            } else {
+                out_codes[i] = vals[i].to_u32()
+            }
+        }
+        vals.len().to_i32()
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+test "version" {
+    assert vb_version() == 1
+}
+
+test "inspect and read_json self-contained" {
+    let schema: Vec<blood_vortex.writer.ColumnSpec> = [
+        blood_vortex.writer.ColumnSpec { name: "id", kind: .Int64, nullable: false },
+        blood_vortex.writer.ColumnSpec { name: "score", kind: .Float64, nullable: false },
+        blood_vortex.writer.ColumnSpec { name: "name", kind: .Utf8, nullable: false },
+    ]
+    let w = blood_vortex.writer.VortexWriter.new(move schema)
+    w.write_chunk([
+        blood_vortex.decode.ColumnData.Int64 { values: [1, 2], valid: [] },
+        blood_vortex.decode.ColumnData.Float64 { values: [10.5, 20.25], valid: [] },
+        blood_vortex.decode.ColumnData.Str { values: ["alice", "heidi"], valid: [] },
+    ])?
+    let data = w.finish([])
+    let meta_json = inspect_to_json(data)?.into_str()?
+    assert meta_json.contains("\"rows\":2")
+
+    let body_json = read_table_to_json(data)?.into_str()?
+    assert body_json.contains("\"alice\"")
+    assert body_json.contains("\"heidi\"")
+    assert body_json.contains("20.25")
+}

@@ -1,0 +1,23 @@
+Package {
+    name: "blood_vortex"
+    ffi: Ffi {
+        symbols: [
+            "vb_version",
+            "vb_inspect",
+            "vb_inspect_tail",
+            "vb_read_json",
+            "vb_read_col_i64",
+            "vb_read_col_i64_valid",
+            "vb_read_col_f64",
+            "vb_read_col_dict_str",
+            "vb_projection_bytes",
+            "vb_decode_projection",
+            "vb_plan_col_chunks",
+            "vb_decode_flat_i64_valid",
+            "vb_decode_flat_bool_valid",
+            "vb_decode_flat_dict_str",
+            "vb_decode_flat_str_raw",
+            "vb_decode_dict_codes_u32",
+        ]
+    }
+}

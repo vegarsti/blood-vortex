@@ -1,0 +1,352 @@
+namespace blood_vortex.fb_write
+
+/// Standard back-to-front FlatBuffers builder (same layout as Google's FlatBufferBuilder).
+/// Every offset returned is measured from the end of `buf`: `buf.len() - head`.
+pub struct FbBuilder {
+    pub buf: Vec<u8>
+    pub head: u64
+    pub cur_fields: Vec<(u64, u64)> // (field_idx, field_offset_from_end)
+    pub table_start: u64
+}
+
+pub fn FbBuilder.new() -> FbBuilder {
+    FbBuilder {
+        buf: Vec.filled<u8>(256, 0),
+        head: 256,
+        cur_fields: [],
+        table_start: 0,
+    }
+}
+
+pub fn FbBuilder.offset(b: FbBuilder) -> u64 {
+    b.buf.len() - b.head
+}
+
+priv fn FbBuilder.ensure(mut b: FbBuilder, need: u64) {
+    if b.head >= need {
+        return
+    }
+    let old_len = b.buf.len()
+    let used = old_len - b.head
+    let new_len = old_len * 2
+    loop {
+        if new_len - used >= need { break }
+        new_len = new_len * 2
+    }
+    let next = Vec.filled<u8>(new_len, 0)
+    let new_head = new_len - used
+    for i in 0..used {
+        next[new_head + i] = b.buf[b.head + i]
+    }
+    b.buf = move next
+    b.head = new_head
+}
+
+pub fn FbBuilder.pad(mut b: FbBuilder, count: u64) {
+    if count == 0 { return }
+    b.ensure(count)
+    b.head = b.head - count
+    for i in 0..count {
+        b.buf[b.head + i] = 0
+    }
+}
+
+pub fn FbBuilder.align(mut b: FbBuilder, align: u64, additional_bytes: u64) {
+    if align <= 1 { return }
+    let used = b.offset() + additional_bytes
+    let rem = used % align
+    if rem != 0 {
+        b.pad(align - rem)
+    }
+}
+
+pub fn FbBuilder.push_u8(mut b: FbBuilder, v: u8) {
+    b.ensure(1)
+    b.head = b.head - 1
+    b.buf[b.head] = v
+}
+
+pub fn FbBuilder.push_u16(mut b: FbBuilder, v: u16) {
+    b.align(2, 2)
+    b.ensure(2)
+    b.head = b.head - 2
+    b.buf[b.head] = (v & 0xFF).to_u8()
+    b.buf[b.head + 1] = ((v >> 8) & 0xFF).to_u8()
+}
+
+pub fn FbBuilder.push_u32(mut b: FbBuilder, v: u32) {
+    b.align(4, 4)
+    b.ensure(4)
+    b.head = b.head - 4
+    b.buf[b.head] = (v & 0xFF).to_u8()
+    b.buf[b.head + 1] = ((v >> 8) & 0xFF).to_u8()
+    b.buf[b.head + 2] = ((v >> 16) & 0xFF).to_u8()
+    b.buf[b.head + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+pub fn FbBuilder.push_i32(mut b: FbBuilder, v: i32) {
+    b.push_u32(v.to_u32())
+}
+
+pub fn FbBuilder.push_u64(mut b: FbBuilder, v: u64) {
+    b.align(8, 8)
+    b.ensure(8)
+    b.head = b.head - 8
+    for i in 0..8 {
+        b.buf[b.head + i] = ((v >> (i * 8)) & 0xFF).to_u8()
+    }
+}
+
+pub fn FbBuilder.push_offset(mut b: FbBuilder, target: u64) {
+    b.align(4, 4)
+    let here = b.offset() + 4
+    let rel = (here - target).to_u32()
+    b.push_u32(rel)
+}
+
+pub fn FbBuilder.create_string(mut b: FbBuilder, s: str) -> u64 {
+    b.align(4, s.len() + 5)
+    b.push_u8(0) // NUL terminator
+    b.ensure(s.len())
+    b.head = b.head - s.len()
+    for i in 0..s.len() {
+        b.buf[b.head + i] = s.byte(i)
+    }
+    b.push_u32(s.len().to_u32())
+    b.offset()
+}
+
+pub fn FbBuilder.create_bytes(mut b: FbBuilder, data: [u8]) -> u64 {
+    b.align(4, data.len() + 4)
+    b.ensure(data.len())
+    b.head = b.head - data.len()
+    for i in 0..data.len() {
+        b.buf[b.head + i] = data[i]
+    }
+    b.push_u32(data.len().to_u32())
+    b.offset()
+}
+
+pub fn FbBuilder.create_u16_vec(mut b: FbBuilder, items: [u16]) -> u64 {
+    b.align(4, items.len() * 2 + 4)
+    let i = items.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        b.push_u16(items[i])
+    }
+    b.push_u32(items.len().to_u32())
+    b.offset()
+}
+
+pub fn FbBuilder.create_u32_vec(mut b: FbBuilder, items: [u32]) -> u64 {
+    b.align(4, items.len() * 4 + 4)
+    let i = items.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        b.push_u32(items[i])
+    }
+    b.push_u32(items.len().to_u32())
+    b.offset()
+}
+
+pub fn FbBuilder.create_offset_vec(mut b: FbBuilder, offsets: [u64]) -> u64 {
+    b.align(4, offsets.len() * 4 + 4)
+    let i = offsets.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        b.push_offset(offsets[i])
+    }
+    b.push_u32(offsets.len().to_u32())
+    b.offset()
+}
+
+pub fn FbBuilder.start_table(mut b: FbBuilder) {
+    b.cur_fields.clear()
+    b.table_start = b.offset()
+}
+
+pub fn FbBuilder.add_u8(mut b: FbBuilder, field_idx: u64, v: u8, default: u8) {
+    if v == default { return }
+    b.push_u8(v)
+    b.cur_fields.push((field_idx, b.offset()))
+}
+
+pub fn FbBuilder.add_bool_flag(mut b: FbBuilder, field_idx: u64, v: bool) {
+    if !v { return }
+    b.push_u8(1)
+    b.cur_fields.push((field_idx, b.offset()))
+}
+
+pub fn FbBuilder.add_u16(mut b: FbBuilder, field_idx: u64, v: u16, default: u16) {
+    if v == default { return }
+    b.push_u16(v)
+    b.cur_fields.push((field_idx, b.offset()))
+}
+
+pub fn FbBuilder.add_u32(mut b: FbBuilder, field_idx: u64, v: u32, default: u32) {
+    if v == default { return }
+    b.push_u32(v)
+    b.cur_fields.push((field_idx, b.offset()))
+}
+
+pub fn FbBuilder.add_u64(mut b: FbBuilder, field_idx: u64, v: u64, default: u64) {
+    if v == default { return }
+    b.push_u64(v)
+    b.cur_fields.push((field_idx, b.offset()))
+}
+
+pub fn FbBuilder.add_offset(mut b: FbBuilder, field_idx: u64, target: u64) {
+    if target == 0 { return }
+    b.push_offset(target)
+    b.cur_fields.push((field_idx, b.offset()))
+}
+
+pub fn FbBuilder.end_table(mut b: FbBuilder) -> u64 {
+    b.align(4, 4)
+    b.push_i32(0) // placeholder for soffset to vtable
+    let table_off = b.offset()
+
+    let max_idx: u64 = 0
+    let has_fields = !b.cur_fields.is_empty()
+    for pair in b.cur_fields {
+        if pair.0 > max_idx { max_idx = pair.0 }
+    }
+    let num_slots: u64 = if has_fields { max_idx + 1 } else { 0 }
+
+    // Write vtable slots in reverse order
+    let s = num_slots
+    loop {
+        if s == 0 { break }
+        s = s - 1
+        let f_off: u16 = 0
+        for pair in b.cur_fields {
+            if pair.0 == s {
+                f_off = (table_off - pair.1).to_u16()
+            }
+        }
+        b.push_u16(f_off)
+    }
+
+    let table_size = (table_off - b.table_start).to_u16()
+    let vtable_size = (4 + num_slots * 2).to_u16()
+    b.push_u16(table_size)
+    b.push_u16(vtable_size)
+    let vtable_off = b.offset()
+
+    // Patch soffset at table_off: vtable_pos = table_pos - soffset => soffset = vtable_off - table_off
+    let soff = (vtable_off - table_off).to_i32().to_u32()
+    let table_pos = b.buf.len() - table_off
+    b.buf[table_pos] = (soff & 0xFF).to_u8()
+    b.buf[table_pos + 1] = ((soff >> 8) & 0xFF).to_u8()
+    b.buf[table_pos + 2] = ((soff >> 16) & 0xFF).to_u8()
+    b.buf[table_pos + 3] = ((soff >> 24) & 0xFF).to_u8()
+
+    b.cur_fields.clear()
+    table_off
+}
+
+/// Finishes the FlatBuffer (aligned to 8 bytes as required by Vortex) and returns the bytes.
+pub fn FbBuilder.finish(mut b: FbBuilder, root: u64) -> Vec<u8> {
+    b.align(8, 4)
+    b.push_offset(root)
+    let total = b.buf.len() - b.head
+    // Pad total length to 8 bytes
+    let pad = (8 - (total % 8)) % 8
+    let out = Vec.with_capacity<u8>(total + pad)
+    for i in b.head..b.buf.len() {
+        out.push(b.buf[i])
+    }
+    for _ in 0..pad {
+        out.push(0)
+    }
+    move out
+}
+
+// ============================================================================
+// Minimal Protobuf wire encoder (for ScalarValue, DictMetadata, BoolMetadata)
+// ============================================================================
+
+pub fn proto_push_varint(mut out: std.bytes.Bytes, val: u64) {
+    let v = val
+    loop {
+        let byte = (v & 0x7F).to_u8()
+        v = v >> 7
+        if v == 0 {
+            out.push_byte(byte)
+            break
+        }
+        out.push_byte(byte | 0x80)
+    }
+}
+
+pub fn zigzag_encode_i64(n: i64) -> u64 {
+    let u = n.to_u64()
+    if n < 0 {
+        ((u ^ 0xFFFF_FFFF_FFFF_FFFF) << 1) | 1
+    } else {
+        u << 1
+    }
+}
+
+pub fn proto_push_tag(mut out: std.bytes.Bytes, field: u64, wire: u64) {
+    proto_push_varint(mut out, (field << 3) | wire)
+}
+
+pub fn encode_scalar_null() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    proto_push_tag(mut b, 1, 0)
+    proto_push_varint(mut b, 0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_scalar_bool(v: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    proto_push_tag(mut b, 2, 0)
+    proto_push_varint(mut b, if v { 1 } else { 0 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_scalar_i64(v: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    proto_push_tag(mut b, 3, 0)
+    proto_push_varint(mut b, zigzag_encode_i64(v))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_scalar_f64(v: f64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    proto_push_tag(mut b, 6, 1)
+    b.push_u64_le(std.f64.to_bits(v))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_scalar_str(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    proto_push_tag(mut b, 7, 2)
+    proto_push_varint(mut b, s.len())
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "flatbuffer roundtrip" {
+    let fb = FbBuilder.new()
+    let s = fb.create_string("hello-vortex")
+    fb.start_table()
+    fb.add_offset(0, s)
+    fb.add_u64(1, 123456789, 0)
+    let root = fb.end_table()
+    let bytes = fb.finish(root)
+
+    let t = blood_vortex.fb.root_table(bytes)?
+    assert (t.get_string(bytes, 0)? ?? "") == "hello-vortex"
+    assert t.get_u64(bytes, 1, 0)? == 123456789
+}
+
+test "zigzag roundtrip" {
+    for v in [-1000i64, -2, -1, 0, 1, 2, 42, 999999] {
+        assert blood_vortex.fb.zigzag_decode_i64(zigzag_encode_i64(v)) == v
+    }
+}

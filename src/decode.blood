@@ -1,0 +1,2095 @@
+namespace blood_vortex.decode
+
+pub enum ColumnData {
+    Int64 { values: Vec<i64>, valid: Vec<bool> }
+    UInt64 { values: Vec<u64>, valid: Vec<bool> }
+    Float64 { values: Vec<f64>, valid: Vec<bool> }
+    Bool { values: Vec<bool>, valid: Vec<bool> }
+    Str { values: Vec<str>, valid: Vec<bool> }
+}
+
+pub struct TableData {
+    pub row_count: u64
+    pub names: Vec<str>
+    pub dtypes: Vec<str>
+    pub columns: Vec<ColumnData>
+}
+
+pub fn ColumnData.len(c: ColumnData) -> u64 {
+    match c {
+        .Int64 { values, .. } => values.len(),
+        .UInt64 { values, .. } => values.len(),
+        .Float64 { values, .. } => values.len(),
+        .Bool { values, .. } => values.len(),
+        .Str { values, .. } => values.len(),
+    }
+}
+
+pub fn ColumnData.as_u64_vec(c: ColumnData) -> Vec<u64> fails { blood_vortex.fb.ParseError } {
+    match c {
+        .UInt64 { values, .. } => values.clone(),
+        .Int64 { values, .. } => {
+            let out = Vec.with_capacity<u64>(values.len())
+            for i in 0..values.len() {
+                out.push(values[i].to_u64())
+            }
+            move out
+        }
+        _ => fail blood_vortex.fb.ParseError.Invalid { msg: "expected integer column" }
+    }
+}
+
+pub fn ColumnData.as_i64_vec(c: ColumnData) -> Vec<i64> fails { blood_vortex.fb.ParseError } {
+    match c {
+        .Int64 { values, .. } => values.clone(),
+        .UInt64 { values, .. } => {
+            let out = Vec.with_capacity<i64>(values.len())
+            for i in 0..values.len() {
+                out.push(values[i].to_i64())
+            }
+            move out
+        }
+        _ => fail blood_vortex.fb.ParseError.Invalid { msg: "expected integer column" }
+    }
+}
+
+pub fn ColumnData.valid_mask(c: ColumnData) -> Vec<bool> {
+    match c {
+        .Int64 { valid, .. } => valid.clone(),
+        .UInt64 { valid, .. } => valid.clone(),
+        .Float64 { valid, .. } => valid.clone(),
+        .Bool { valid, .. } => valid.clone(),
+        .Str { valid, .. } => valid.clone(),
+    }
+}
+
+priv fn append_valid(mut dst: Vec<bool>, dst_prev_len: u64, src: [bool], src_len: u64) {
+    if dst.is_empty() && src.is_empty() {
+        return
+    }
+    if dst.is_empty() {
+        for _ in 0..dst_prev_len {
+            dst.push(true)
+        }
+    }
+    if src.is_empty() {
+        for _ in 0..src_len {
+            dst.push(true)
+        }
+    } else {
+        for i in 0..src.len() {
+            dst.push(src[i])
+        }
+    }
+}
+
+pub fn append_column(move dst: ColumnData, move src: ColumnData) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let prev_len = dst.len()
+    match (move dst, move src) {
+        (.Int64 { values: a, valid: va }, .Int64 { values: b, valid: vb }) => {
+            let b_len = b.len()
+            for x in b { a.push(x) }
+            append_valid(mut va, prev_len, vb, b_len)
+            ColumnData.Int64 { values: move a, valid: move va }
+        }
+        (.UInt64 { values: a, valid: va }, .UInt64 { values: b, valid: vb }) => {
+            let b_len = b.len()
+            for x in b { a.push(x) }
+            append_valid(mut va, prev_len, vb, b_len)
+            ColumnData.UInt64 { values: move a, valid: move va }
+        }
+        (.Float64 { values: a, valid: va }, .Float64 { values: b, valid: vb }) => {
+            let b_len = b.len()
+            for x in b { a.push(x) }
+            append_valid(mut va, prev_len, vb, b_len)
+            ColumnData.Float64 { values: move a, valid: move va }
+        }
+        (.Bool { values: a, valid: va }, .Bool { values: b, valid: vb }) => {
+            let b_len = b.len()
+            for x in b { a.push(x) }
+            append_valid(mut va, prev_len, vb, b_len)
+            ColumnData.Bool { values: move a, valid: move va }
+        }
+        (.Str { values: a, valid: va }, .Str { values: b, valid: vb }) => {
+            let b_len = b.len()
+            for x in move b { a.push(move x) }
+            append_valid(mut va, prev_len, vb, b_len)
+            ColumnData.Str { values: move a, valid: move va }
+        }
+        _ => fail blood_vortex.fb.ParseError.Invalid { msg: "mismatched chunk column types" }
+    }
+}
+
+priv fn get_buf_range(
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    local_idx: u64,
+) -> blood_vortex.format.BufferRange fails { blood_vortex.fb.ParseError } {
+    if local_idx >= node.buffer_indices.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "missing buffer in array node" }
+    }
+    let global_idx = node.buffer_indices[local_idx].to_u64()
+    if global_idx >= arr.buffers.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "buffer index out of bounds" }
+    }
+    let r = arr.buffers[global_idx]
+    if r.compression != 0 {
+        fail blood_vortex.fb.ParseError.Unsupported { msg: "compressed array buffers (LZ4) not yet supported" }
+    }
+    r
+}
+
+priv fn decode_validity_child(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    child: blood_vortex.format.ArrayNode,
+    len: u64,
+) -> Vec<bool> fails { blood_vortex.fb.ParseError } {
+    let col = decode_node(seg, arr, child, blood_vortex.format.DType.Bool { nullable: false }, len)?
+    match move col {
+        .Bool { values, .. } => move values,
+        _ => fail blood_vortex.fb.ParseError.Invalid { msg: "validity child was not Bool" }
+    }
+}
+
+// ============================================================================
+// vortex.primitive
+// ============================================================================
+
+priv fn decode_primitive(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    ptype: blood_vortex.format.PType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let r = get_buf_range(arr, node, 0)?
+    let buf = seg[r.start..r.start + r.len]
+    let valid: Vec<bool> = if node.children.len() > 0 {
+        decode_validity_child(seg, arr, node.children[0], len)?
+    } else {
+        []
+    }
+
+    match ptype {
+        .U8 => {
+            let out = Vec.with_capacity<u64>(len)
+            for i in 0..len { out.push(blood_vortex.fb.read_u8(buf, i)?.to_u64()) }
+            ColumnData.UInt64 { values: move out, valid: move valid }
+        }
+        .U16 => {
+            let out = Vec.with_capacity<u64>(len)
+            for i in 0..len { out.push(blood_vortex.fb.read_u16_le(buf, i * 2)?.to_u64()) }
+            ColumnData.UInt64 { values: move out, valid: move valid }
+        }
+        .U32 => {
+            let out = Vec.with_capacity<u64>(len)
+            for i in 0..len { out.push(blood_vortex.fb.read_u32_le(buf, i * 4)?.to_u64()) }
+            ColumnData.UInt64 { values: move out, valid: move valid }
+        }
+        .U64 => {
+            let out = Vec.with_capacity<u64>(len)
+            for i in 0..len { out.push(blood_vortex.fb.read_u64_le(buf, i * 8)?) }
+            ColumnData.UInt64 { values: move out, valid: move valid }
+        }
+        .I8 => {
+            let out = Vec.with_capacity<i64>(len)
+            for i in 0..len { out.push(blood_vortex.fb.read_u8(buf, i)?.to_i8().to_i64()) }
+            ColumnData.Int64 { values: move out, valid: move valid }
+        }
+        .I16 => {
+            let out = Vec.with_capacity<i64>(len)
+            for i in 0..len { out.push(blood_vortex.fb.read_i16_le(buf, i * 2)?.to_i64()) }
+            ColumnData.Int64 { values: move out, valid: move valid }
+        }
+        .I32 => {
+            let out = Vec.with_capacity<i64>(len)
+            for i in 0..len { out.push(blood_vortex.fb.read_i32_le(buf, i * 4)?.to_i64()) }
+            ColumnData.Int64 { values: move out, valid: move valid }
+        }
+        .I64 => {
+            let out = Vec.with_capacity<i64>(len)
+            for i in 0..len { out.push(blood_vortex.fb.read_i64_le(buf, i * 8)?) }
+            ColumnData.Int64 { values: move out, valid: move valid }
+        }
+        .F32 => {
+            let out = Vec.with_capacity<f64>(len)
+            for i in 0..len { out.push(blood_vortex.fb.read_f32_le(buf, i * 4)?.to_f64()) }
+            ColumnData.Float64 { values: move out, valid: move valid }
+        }
+        .F64 => {
+            let out = Vec.with_capacity<f64>(len)
+            for i in 0..len { out.push(blood_vortex.fb.read_f64_le(buf, i * 8)?) }
+            ColumnData.Float64 { values: move out, valid: move valid }
+        }
+        .F16 => fail blood_vortex.fb.ParseError.Unsupported { msg: "f16 primitive not yet supported" }
+    }
+}
+
+// ============================================================================
+// vortex.bool
+// ============================================================================
+
+priv fn decode_bool(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let bit_offset: u64 = 0
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { bit_offset = c.read_varint(node.metadata)? }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+
+    let r = get_buf_range(arr, node, 0)?
+    let buf = seg[r.start..r.start + r.len]
+    let valid: Vec<bool> = if node.children.len() > 0 {
+        decode_validity_child(seg, arr, node.children[0], len)?
+    } else {
+        []
+    }
+
+    let out = Vec.with_capacity<bool>(len)
+    for i in 0..len {
+        let bit_pos = bit_offset + i
+        let byte = blood_vortex.fb.read_u8(buf, bit_pos / 8)?
+        let bit = (byte >> (bit_pos % 8).to_u8()) & 1
+        out.push(bit != 0)
+    }
+    ColumnData.Bool { values: move out, valid: move valid }
+}
+
+// ============================================================================
+// vortex.constant
+// ============================================================================
+
+priv fn decode_constant(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    dtype: blood_vortex.format.DType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let r = get_buf_range(arr, node, 0)?
+    let sv = blood_vortex.fb.decode_scalar_value(seg[r.start..r.start + r.len])?
+
+    match sv {
+        .Null => {
+            let valid = Vec.filled<bool>(len, false)
+            match dtype {
+                .Bool { .. } => ColumnData.Bool { values: Vec.filled<bool>(len, false), valid: move valid },
+                .Utf8 { .. } | .Binary { .. } => ColumnData.Str { values: Vec.filled<str>(len, ""), valid: move valid },
+                .Primitive { ptype: .F32 | .F64, .. } => ColumnData.Float64 { values: Vec.filled<f64>(len, 0.0), valid: move valid },
+                .Primitive { ptype: .U8 | .U16 | .U32 | .U64, .. } => ColumnData.UInt64 { values: Vec.filled<u64>(len, 0), valid: move valid },
+                _ => ColumnData.Int64 { values: Vec.filled<i64>(len, 0), valid: move valid },
+            }
+        }
+        .Bool(b) => ColumnData.Bool { values: Vec.filled<bool>(len, b), valid: [] },
+        .I64(v) => ColumnData.Int64 { values: Vec.filled<i64>(len, v), valid: [] },
+        .U64(v) => ColumnData.UInt64 { values: Vec.filled<u64>(len, v), valid: [] },
+        .F32(v) => ColumnData.Float64 { values: Vec.filled<f64>(len, v.to_f64()), valid: [] },
+        .F64(v) => ColumnData.Float64 { values: Vec.filled<f64>(len, v), valid: [] },
+        .Str(s) => ColumnData.Str { values: Vec.filled<str>(len, move s), valid: [] },
+        .Bytes(_) => fail blood_vortex.fb.ParseError.Unsupported { msg: "constant bytes not yet supported" },
+    }
+}
+
+// ============================================================================
+// vortex.sequence
+// ============================================================================
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_i64(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_mul_i64(a: i64, b: i64) -> i64 { a * b }
+
+priv fn decode_sequence(
+    node: blood_vortex.format.ArrayNode,
+    ptype: blood_vortex.format.PType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let base_sv = blood_vortex.fb.ScalarVal.I64(0)
+    let mult_sv = blood_vortex.fb.ScalarVal.I64(1)
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(node.metadata)?
+                base_sv = blood_vortex.fb.decode_scalar_value(node.metadata[s..e])?
+            }
+            .Some((2, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(node.metadata)?
+                mult_sv = blood_vortex.fb.decode_scalar_value(node.metadata[s..e])?
+            }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+
+    match ptype {
+        .U8 | .U16 | .U32 | .U64 => {
+            let base: u64 = match base_sv { .U64(v) => v, .I64(v) => v.to_u64(), _ => 0 }
+            let mult: i64 = match mult_sv { .I64(v) => v, .U64(v) => v.to_i64(), _ => 1 }
+            let out = Vec.with_capacity<u64>(len)
+            for i in 0..len {
+                let v = wrap_add_u64(base, wrap_mul_i64(i.to_i64(), mult).to_u64())
+                out.push(v)
+            }
+            ColumnData.UInt64 { values: move out, valid: [] }
+        }
+        _ => {
+            let base: i64 = match base_sv { .I64(v) => v, .U64(v) => v.to_i64(), _ => 0 }
+            let mult: i64 = match mult_sv { .I64(v) => v, .U64(v) => v.to_i64(), _ => 1 }
+            let out = Vec.with_capacity<i64>(len)
+            for i in 0..len {
+                let v = wrap_add_i64(base, wrap_mul_i64(i.to_i64(), mult))
+                out.push(v)
+            }
+            ColumnData.Int64 { values: move out, valid: [] }
+        }
+    }
+}
+
+// ============================================================================
+// vortex.varbinview
+// ============================================================================
+
+priv fn decode_varbinview(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let nbufs = node.buffer_indices.len()
+    if nbufs == 0 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "varbinview missing views buffer" }
+    }
+    // Views buffer is the LAST buffer; data buffers are 0 .. nbufs - 1
+    let views_range = get_buf_range(arr, node, nbufs - 1)?
+    let views = seg[views_range.start..views_range.start + views_range.len]
+    let valid: Vec<bool> = if node.children.len() > 0 {
+        decode_validity_child(seg, arr, node.children[0], len)?
+    } else {
+        []
+    }
+
+    let out = Vec.with_capacity<str>(len)
+    for i in 0..len {
+        let p = i * 16
+        let slen = blood_vortex.fb.read_u32_le(views, p)?.to_u64()
+        let bytes_slice_start: u64 = 0
+        let bytes_slice_end: u64 = 0
+        if slen <= 12 {
+            if p + 4 + slen > views.len() {
+                fail blood_vortex.fb.ParseError.Truncated { at: p }
+            }
+            // Inline string inside the 16-byte view at offset +4
+            let s = try {
+                std.text.from_utf8_slice(views[p + 4..p + 4 + slen])?
+            } catch {
+                std.Malformed { .. } => fail blood_vortex.fb.ParseError.Invalid { msg: "invalid utf-8 in varbinview" }
+            }
+            out.push(move s)
+        } else {
+            let buf_idx = blood_vortex.fb.read_u32_le(views, p + 8)?.to_u64()
+            let off = blood_vortex.fb.read_u32_le(views, p + 12)?.to_u64()
+            let dr = get_buf_range(arr, node, buf_idx)?
+            bytes_slice_start = dr.start + off
+            bytes_slice_end = bytes_slice_start + slen
+            if bytes_slice_end > dr.start + dr.len {
+                fail blood_vortex.fb.ParseError.Truncated { at: bytes_slice_start }
+            }
+            let s = try {
+                std.text.from_utf8_slice(seg[bytes_slice_start..bytes_slice_end])?
+            } catch {
+                std.Malformed { .. } => fail blood_vortex.fb.ParseError.Invalid { msg: "invalid utf-8 in varbinview data" }
+            }
+            out.push(move s)
+        }
+    }
+    ColumnData.Str { values: move out, valid: move valid }
+}
+
+// ============================================================================
+// vortex.fsst
+// ============================================================================
+
+priv fn decode_fsst(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let uncomp_pt = blood_vortex.format.PType.U8
+    let offsets_pt = blood_vortex.format.PType.U8
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { uncomp_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((2, 0)) => { offsets_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+
+    if node.buffer_indices.len() < 3 || node.children.len() < 2 {
+        fail blood_vortex.fb.ParseError.Unsupported { msg: "legacy FSST format not supported" }
+    }
+    let sym_r = get_buf_range(arr, node, 0)?
+    let sym_len_r = get_buf_range(arr, node, 1)?
+    let codes_r = get_buf_range(arr, node, 2)?
+
+    let symbols = seg[sym_r.start..sym_r.start + sym_r.len]
+    let sym_lens = seg[sym_len_r.start..sym_len_r.start + sym_len_r.len]
+    let codes = seg[codes_r.start..codes_r.start + codes_r.len]
+
+    // Child 0: uncompressed_lengths (len), Child 1: codes_offsets (len + 1), Child 2: optional validity
+    let _ = uncomp_pt
+    let offsets_col = decode_node(
+        seg, arr, node.children[1],
+        blood_vortex.format.DType.Primitive { ptype: offsets_pt, nullable: false },
+        len + 1,
+    )?
+    let offsets = offsets_col.as_u64_vec()?
+
+    let valid: Vec<bool> = if node.children.len() >= 3 {
+        decode_validity_child(seg, arr, node.children[2], len)?
+    } else {
+        []
+    }
+
+    let out = Vec.with_capacity<str>(len)
+    let scratch = std.bytes.Bytes.new()
+    for i in 0..len {
+        scratch.clear()
+        let start = offsets[i]
+        let end = offsets[i + 1]
+        if start > end || end > codes.len() {
+            fail blood_vortex.fb.ParseError.Truncated { at: start }
+        }
+        let p = start
+        loop {
+            if p >= end { break }
+            let code = codes[p]
+            if code == 255 {
+                if p + 1 >= end {
+                    fail blood_vortex.fb.ParseError.Truncated { at: p }
+                }
+                scratch.push_byte(codes[p + 1])
+                p = p + 2
+            } else {
+                let ci = code.to_u64()
+                if ci >= sym_lens.len() {
+                    fail blood_vortex.fb.ParseError.Invalid { msg: "FSST symbol index out of range" }
+                }
+                let sl = sym_lens[ci].to_u64()
+                let so = ci * 8
+                if so + sl > symbols.len() {
+                    fail blood_vortex.fb.ParseError.Truncated { at: so }
+                }
+                scratch.push_bytes(symbols[so..so + sl])
+                p = p + 1
+            }
+        }
+        let s = try {
+            std.text.from_utf8_slice(scratch.view_of())?
+        } catch {
+            std.Malformed { .. } => fail blood_vortex.fb.ParseError.Invalid { msg: "invalid utf-8 in FSST output" }
+        }
+        out.push(move s)
+    }
+    ColumnData.Str { values: move out, valid: move valid }
+}
+
+// ============================================================================
+// vortex.dict
+// ============================================================================
+
+priv fn gather_dict(
+    codes: [u64],
+    codes_valid: [bool],
+    move values_col: ColumnData,
+) -> ColumnData {
+    let len = codes.len()
+    match move values_col {
+        .Int64 { values, valid: vv } => {
+            let out = Vec.with_capacity<i64>(len)
+            let combined_valid: Vec<bool> = []
+            let has_nulls = !codes_valid.is_empty() || !vv.is_empty()
+            for i in 0..len {
+                let c_ok = codes_valid.is_empty() || codes_valid[i]
+                let idx = codes[i]
+                let v_ok = c_ok && (vv.is_empty() || vv[idx])
+                if has_nulls { combined_valid.push(v_ok) }
+                out.push(if c_ok { values[idx] } else { 0 })
+            }
+            ColumnData.Int64 { values: move out, valid: move combined_valid }
+        }
+        .UInt64 { values, valid: vv } => {
+            let out = Vec.with_capacity<u64>(len)
+            let combined_valid: Vec<bool> = []
+            let has_nulls = !codes_valid.is_empty() || !vv.is_empty()
+            for i in 0..len {
+                let c_ok = codes_valid.is_empty() || codes_valid[i]
+                let idx = codes[i]
+                let v_ok = c_ok && (vv.is_empty() || vv[idx])
+                if has_nulls { combined_valid.push(v_ok) }
+                out.push(if c_ok { values[idx] } else { 0 })
+            }
+            ColumnData.UInt64 { values: move out, valid: move combined_valid }
+        }
+        .Float64 { values, valid: vv } => {
+            let out = Vec.with_capacity<f64>(len)
+            let combined_valid: Vec<bool> = []
+            let has_nulls = !codes_valid.is_empty() || !vv.is_empty()
+            for i in 0..len {
+                let c_ok = codes_valid.is_empty() || codes_valid[i]
+                let idx = codes[i]
+                let v_ok = c_ok && (vv.is_empty() || vv[idx])
+                if has_nulls { combined_valid.push(v_ok) }
+                out.push(if c_ok { values[idx] } else { 0.0 })
+            }
+            ColumnData.Float64 { values: move out, valid: move combined_valid }
+        }
+        .Bool { values, valid: vv } => {
+            let out = Vec.with_capacity<bool>(len)
+            let combined_valid: Vec<bool> = []
+            let has_nulls = !codes_valid.is_empty() || !vv.is_empty()
+            for i in 0..len {
+                let c_ok = codes_valid.is_empty() || codes_valid[i]
+                let idx = codes[i]
+                let v_ok = c_ok && (vv.is_empty() || vv[idx])
+                if has_nulls { combined_valid.push(v_ok) }
+                out.push(if c_ok { values[idx] } else { false })
+            }
+            ColumnData.Bool { values: move out, valid: move combined_valid }
+        }
+        .Str { values, valid: vv } => {
+            let out = Vec.with_capacity<str>(len)
+            let combined_valid: Vec<bool> = []
+            let has_nulls = !codes_valid.is_empty() || !vv.is_empty()
+            for i in 0..len {
+                let c_ok = codes_valid.is_empty() || codes_valid[i]
+                let idx = codes[i]
+                let v_ok = c_ok && (vv.is_empty() || vv[idx])
+                if has_nulls { combined_valid.push(v_ok) }
+                out.push(if c_ok { values[idx].clone() } else { "" })
+            }
+            ColumnData.Str { values: move out, valid: move combined_valid }
+        }
+    }
+}
+
+priv fn decode_dict(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    dtype: blood_vortex.format.DType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let values_len: u64 = 0
+    let codes_pt = blood_vortex.format.PType.U8
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { values_len = c.read_varint(node.metadata)? }
+            .Some((2, 0)) => { codes_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+    if node.children.len() < 2 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "dict array missing children" }
+    }
+    let codes_col = decode_node(
+        seg, arr, node.children[0],
+        blood_vortex.format.DType.Primitive { ptype: codes_pt, nullable: true },
+        len,
+    )?
+    let codes = codes_col.as_u64_vec()?
+    let codes_valid = codes_col.valid_mask()
+
+    let values_col = decode_node(seg, arr, node.children[1], dtype, values_len)?
+    gather_dict(codes, codes_valid, move values_col)
+}
+
+// ============================================================================
+// FastLanes BitPacking (v1 & v2)
+// ============================================================================
+
+priv fn fl_order(k: u64) -> u64 {
+    match k {
+        0 => 0,
+        1 => 4,
+        2 => 2,
+        3 => 6,
+        4 => 1,
+        5 => 5,
+        6 => 3,
+        _ => 7,
+    }
+}
+
+/// FastLanes unified 1024-element transpose index (Afroozeh et al., VLDB 2023; `fastlanes` crate):
+///   `index(row, lane) = FL_ORDER[row / 8] * 16 + (row % 8) * 128 + lane`
+/// where `FL_ORDER = [0, 4, 2, 6, 1, 5, 3, 7]`, `row in 0..T_BITS`, `lane in 0..(1024 / T_BITS)`.
+priv fn fl_index(row: u64, lane: u64) -> u64 {
+    let o = row / 8
+    let s = row % 8
+    fl_order(o) * 16 + s * 128 + lane
+}
+
+priv fn read_word(buf: [u8], t_bytes: u64, idx: u64) -> u64 fails { blood_vortex.fb.ParseError } {
+    let p = idx * t_bytes
+    match t_bytes {
+        1 => blood_vortex.fb.read_u8(buf, p)?.to_u64(),
+        2 => blood_vortex.fb.read_u16_le(buf, p)?.to_u64(),
+        4 => blood_vortex.fb.read_u32_le(buf, p)?.to_u64(),
+        _ => blood_vortex.fb.read_u64_le(buf, p)?,
+    }
+}
+
+priv fn unpack_fl_block(
+    packed: [u8],
+    t_bits: u64,
+    bit_width: u64,
+    mut out: Vec<u64>,
+) fails { blood_vortex.fb.ParseError } {
+    // Ensure out has 1024 slots (caller clears/fills)
+    for i in 0..1024 {
+        out[i] = 0
+    }
+    if bit_width == 0 {
+        return
+    }
+    let t_bytes = t_bits / 8
+    let lanes = 1024 / t_bits
+    let mask: u64 = if bit_width == 64 {
+        0xFFFF_FFFF_FFFF_FFFF
+    } else {
+        (1u64 << bit_width) - 1
+    }
+
+    for lane in 0..lanes {
+        for row in 0..t_bits {
+            let bit_pos = row * bit_width
+            let word_idx = bit_pos / t_bits
+            let bit_in_word = bit_pos % t_bits
+            let w0 = read_word(packed, t_bytes, word_idx * lanes + lane)?
+            let val = if bit_in_word + bit_width <= t_bits {
+                (w0 >> bit_in_word) & mask
+            } else {
+                let lo_bits = t_bits - bit_in_word
+                let w1 = read_word(packed, t_bytes, (word_idx + 1) * lanes + lane)?
+                ((w0 >> bit_in_word) | (w1 << lo_bits)) & mask
+            }
+            let out_idx = fl_index(row, lane)
+            out[out_idx] = val
+        }
+    }
+}
+
+priv fn sign_extend(val: u64, ptype: blood_vortex.format.PType) -> i64 {
+    match ptype {
+        .I8 => val.to_u8().to_i8().to_i64(),
+        .I16 => val.to_u16().to_i16().to_i64(),
+        .I32 => val.to_u32().to_i32().to_i64(),
+        .I64 => val.to_i64(),
+        _ => val.to_i64(),
+    }
+}
+
+priv fn decode_bitpacked_v1(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    ptype: blood_vortex.format.PType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let bit_width: u64 = 0
+    let offset: u64 = 0
+    let patches = PatchesMeta {
+        present: false,
+        len: 0,
+        offset: 0,
+        indices_pt: blood_vortex.format.PType.U8,
+        has_chunk_offsets: false,
+    }
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { bit_width = c.read_varint(node.metadata)? }
+            .Some((2, 0)) => { offset = c.read_varint(node.metadata)? }
+            .Some((3, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(node.metadata)?
+                patches = parse_patches_meta(node.metadata[s..e])?
+            }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+
+    let r = get_buf_range(arr, node, 0)?
+    let packed = seg[r.start..r.start + r.len]
+
+    let validity_child_idx: u64 = if patches.present {
+        if patches.has_chunk_offsets { 3 } else { 2 }
+    } else {
+        0
+    }
+    let valid: Vec<bool> = if node.children.len() > validity_child_idx {
+        decode_validity_child(seg, arr, node.children[validity_child_idx], len)?
+    } else {
+        []
+    }
+
+    let num_blocks = if len == 0 { 0 } else { (offset + len + 1023) / 1024 }
+    let block_bytes = 128 * bit_width
+    let t_bits = ptype.byte_width() * 8
+    let block_buf = Vec.filled<u64>(1024, 0)
+    let raw_out = Vec.with_capacity<u64>(len)
+
+    for b in 0..num_blocks {
+        let b_start = b * block_bytes
+        let b_end = b_start + block_bytes
+        unpack_fl_block(packed[b_start..b_end], t_bits, bit_width, mut block_buf)?
+
+        let elem_start = if b == 0 { offset } else { 0 }
+        let remaining = len - raw_out.len()
+        let take = if 1024 - elem_start < remaining { 1024 - elem_start } else { remaining }
+        for j in 0..take {
+            raw_out.push(block_buf[elem_start + j])
+        }
+    }
+
+    if patches.present && patches.len > 0 {
+        let p_idx_col = decode_node(
+            seg, arr, node.children[0],
+            blood_vortex.format.DType.Primitive { ptype: patches.indices_pt, nullable: false },
+            patches.len,
+        )?
+        let p_idx = p_idx_col.as_u64_vec()?
+        let p_val_col = decode_node(
+            seg, arr, node.children[1],
+            blood_vortex.format.DType.Primitive { ptype, nullable: true },
+            patches.len,
+        )?
+        let p_vals = p_val_col.as_u64_vec()?
+        for k in 0..patches.len {
+            let pos = p_idx[k] - patches.offset
+            if pos < len {
+                raw_out[pos] = p_vals[k]
+            }
+        }
+    }
+
+    match ptype {
+        .U8 | .U16 | .U32 | .U64 => ColumnData.UInt64 { values: move raw_out, valid: move valid },
+        _ => {
+            let signed = Vec.with_capacity<i64>(len)
+            for i in 0..len {
+                signed.push(sign_extend(raw_out[i], ptype))
+            }
+            ColumnData.Int64 { values: move signed, valid: move valid }
+        }
+    }
+}
+
+priv fn decode_bitpacked_v2(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    ptype: blood_vortex.format.PType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let offset: u64 = 0
+    let block_offsets_pt = blood_vortex.format.PType.U8
+    let has_patches = false
+    let has_validity = false
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { offset = c.read_varint(node.metadata)? }
+            .Some((2, 0)) => { block_offsets_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((3, 2)) => {
+                let _ = c.read_bytes_slice_range(node.metadata)?
+                has_patches = true
+            }
+            .Some((4, 0)) => { has_validity = c.read_varint(node.metadata)? != 0 }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+
+    if has_patches {
+        fail blood_vortex.fb.ParseError.Unsupported { msg: "bitpacked.v2 patches not yet supported" }
+    }
+
+    let r = get_buf_range(arr, node, 0)?
+    let packed = seg[r.start..r.start + r.len]
+
+    let num_blocks = if len == 0 { 0 } else { (offset + len + 1023) / 1024 }
+    let bo_col = decode_node(
+        seg, arr, node.children[0],
+        blood_vortex.format.DType.Primitive { ptype: block_offsets_pt, nullable: false },
+        num_blocks + 1,
+    )?
+    let block_offsets = bo_col.as_u64_vec()?
+
+    let valid: Vec<bool> = if has_validity {
+        let v_idx = node.children.len() - 1
+        decode_validity_child(seg, arr, node.children[v_idx], len)?
+    } else {
+        []
+    }
+
+    let t_bits = ptype.byte_width() * 8
+    let block_buf = Vec.filled<u64>(1024, 0)
+    let raw_out = Vec.with_capacity<u64>(len)
+
+    for b in 0..num_blocks {
+        let b_start = block_offsets[b]
+        let b_end = block_offsets[b + 1]
+        let b_len = b_end - b_start
+        let bw = b_len / 128
+        unpack_fl_block(packed[b_start..b_end], t_bits, bw, mut block_buf)?
+
+        let elem_start = if b == 0 { offset } else { 0 }
+        let remaining = len - raw_out.len()
+        let take = if 1024 - elem_start < remaining { 1024 - elem_start } else { remaining }
+        for j in 0..take {
+            raw_out.push(block_buf[elem_start + j])
+        }
+    }
+
+    match ptype {
+        .U8 | .U16 | .U32 | .U64 => ColumnData.UInt64 { values: move raw_out, valid: move valid },
+        _ => {
+            let signed = Vec.with_capacity<i64>(len)
+            for i in 0..len {
+                signed.push(sign_extend(raw_out[i], ptype))
+            }
+            ColumnData.Int64 { values: move signed, valid: move valid }
+        }
+    }
+}
+
+// ============================================================================
+// FastLanes Frame-of-Reference (v2)
+// ============================================================================
+
+priv fn decode_for_v1(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    ptype: blood_vortex.format.PType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    if node.children.is_empty() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "fastlanes.for missing encoded child" }
+    }
+    let ref_sv = blood_vortex.fb.decode_scalar_value(node.metadata)?
+    let dt = blood_vortex.format.DType.Primitive { ptype, nullable: true }
+    let encoded_col = decode_node(seg, arr, node.children[0], dt, len)?
+
+    match move encoded_col {
+        .UInt64 { values, valid } => {
+            let ref_u: u64 = match ref_sv { .U64(v) => v, .I64(v) => v.to_u64(), _ => 0 }
+            let mask: u64 = match ptype {
+                .U8 => 0xFF,
+                .U16 => 0xFFFF,
+                .U32 => 0xFFFF_FFFF,
+                _ => 0xFFFF_FFFF_FFFF_FFFF,
+            }
+            for i in 0..len {
+                values[i] = wrap_add_u64(values[i], ref_u) & mask
+            }
+            ColumnData.UInt64 { values: move values, valid: move valid }
+        }
+        .Int64 { values, valid } => {
+            let ref_u: u64 = match ref_sv { .I64(v) => v.to_u64(), .U64(v) => v, _ => 0 }
+            for i in 0..len {
+                let sum = wrap_add_u64(values[i].to_u64(), ref_u)
+                values[i] = sign_extend(sum, ptype)
+            }
+            ColumnData.Int64 { values: move values, valid: move valid }
+        }
+        _ => fail blood_vortex.fb.ParseError.Invalid { msg: "fastlanes.for type mismatch" }
+    }
+}
+
+priv fn decode_for_v2(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    ptype: blood_vortex.format.PType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let offset: u64 = 0
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { offset = c.read_varint(node.metadata)? }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+    if node.children.len() < 2 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "fastlanes.for.v2 missing children" }
+    }
+    let dt = blood_vortex.format.DType.Primitive { ptype, nullable: true }
+    let encoded_col = decode_node(seg, arr, node.children[0], dt, len)?
+    let num_chunks = if len == 0 { 0 } else { (offset + len + 1023) / 1024 }
+    let refs_col = decode_node(
+        seg, arr, node.children[1],
+        blood_vortex.format.DType.Primitive { ptype, nullable: false },
+        num_chunks,
+    )?
+
+    match (move encoded_col, move refs_col) {
+        (.UInt64 { values, valid }, .UInt64 { values: refs, .. }) => {
+            let mask: u64 = match ptype {
+                .U8 => 0xFF,
+                .U16 => 0xFFFF,
+                .U32 => 0xFFFF_FFFF,
+                _ => 0xFFFF_FFFF_FFFF_FFFF,
+            }
+            for i in 0..len {
+                let chunk = (offset + i) / 1024
+                values[i] = wrap_add_u64(values[i], refs[chunk]) & mask
+            }
+            ColumnData.UInt64 { values: move values, valid: move valid }
+        }
+        (.Int64 { values, valid }, .Int64 { values: refs, .. }) => {
+            for i in 0..len {
+                let chunk = (offset + i) / 1024
+                let sum = wrap_add_u64(values[i].to_u64(), refs[chunk].to_u64())
+                values[i] = sign_extend(sum, ptype)
+            }
+            ColumnData.Int64 { values: move values, valid: move valid }
+        }
+        _ => fail blood_vortex.fb.ParseError.Invalid { msg: "fastlanes.for.v2 type mismatch" }
+    }
+}
+
+// ============================================================================
+// vortex.alp (Adaptive Lossless Floating-Point)
+// ============================================================================
+
+priv fn pow10_f64(exp: u64) -> f64 {
+    let p: f64 = 1.0
+    for _ in 0..exp {
+        p = p * 10.0
+    }
+    p
+}
+
+priv fn decode_alp(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    ptype: blood_vortex.format.PType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let exp_e: u64 = 0
+    let exp_f: u64 = 0
+    let has_patches = false
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { exp_e = c.read_varint(node.metadata)? }
+            .Some((2, 0)) => { exp_f = c.read_varint(node.metadata)? }
+            .Some((3, 2)) => {
+                let _ = c.read_bytes_slice_range(node.metadata)?
+                has_patches = true
+            }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+    if has_patches {
+        fail blood_vortex.fb.ParseError.Unsupported { msg: "ALP patches not yet supported" }
+    }
+
+    let enc_pt = match ptype {
+        .F32 => blood_vortex.format.PType.I32,
+        _ => blood_vortex.format.PType.I64,
+    }
+    let encoded_col = decode_node(
+        seg, arr, node.children[0],
+        blood_vortex.format.DType.Primitive { ptype: enc_pt, nullable: true },
+        len,
+    )?
+    let enc_vals = encoded_col.as_i64_vec()?
+    let valid = encoded_col.valid_mask()
+
+    let f10 = pow10_f64(exp_f)
+    let if10 = 1.0 / pow10_f64(exp_e)
+    let out = Vec.with_capacity<f64>(len)
+    for i in 0..len {
+        out.push(enc_vals[i].to_f64() * f10 * if10)
+    }
+    ColumnData.Float64 { values: move out, valid: move valid }
+}
+
+@derive(Copy)
+priv struct PatchesMeta {
+    pub present: bool
+    pub len: u64
+    pub offset: u64
+    pub indices_pt: blood_vortex.format.PType
+    pub has_chunk_offsets: bool
+}
+
+priv fn parse_patches_meta(buf: [u8]) -> PatchesMeta fails { blood_vortex.fb.ParseError } {
+    let len: u64 = 0
+    let offset: u64 = 0
+    let indices_pt = blood_vortex.format.PType.U8
+    let has_chunk_offsets = false
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(buf)? {
+            .None => break,
+            .Some((1, 0)) => { len = c.read_varint(buf)? }
+            .Some((2, 0)) => { offset = c.read_varint(buf)? }
+            .Some((3, 0)) => { indices_pt = blood_vortex.format.ptype_from_u8(c.read_varint(buf)?.to_u8())? }
+            .Some((4, 0)) => {
+                let _ = c.read_varint(buf)?
+                has_chunk_offsets = true
+            }
+            .Some((_, w)) => c.skip_field(buf, w)?
+        }
+    }
+    PatchesMeta { present: true, len, offset, indices_pt, has_chunk_offsets }
+}
+
+// ============================================================================
+// vortex.alprd (ALP Real-Double)
+// ============================================================================
+
+priv fn decode_alprd(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    ptype: blood_vortex.format.PType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let right_bw: u64 = 0
+    let dict: Vec<u64> = []
+    let left_pt = blood_vortex.format.PType.U8
+    let patches = PatchesMeta {
+        present: false,
+        len: 0,
+        offset: 0,
+        indices_pt: blood_vortex.format.PType.U8,
+        has_chunk_offsets: false,
+    }
+
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { right_bw = c.read_varint(node.metadata)? }
+            .Some((2, 0)) => { let _ = c.read_varint(node.metadata)? }
+            .Some((3, 0)) => { dict.push(c.read_varint(node.metadata)?) }
+            .Some((3, 2)) => {
+                // Packed repeated uint32
+                let (s, e) = c.read_bytes_slice_range(node.metadata)?
+                let sub = node.metadata[s..e]
+                let sc = blood_vortex.fb.ProtoCursor.new()
+                loop {
+                    if sc.pos >= sub.len() { break }
+                    dict.push(sc.read_varint(sub)?)
+                }
+            }
+            .Some((4, 0)) => { left_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((5, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(node.metadata)?
+                patches = parse_patches_meta(node.metadata[s..e])?
+            }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+
+    if node.children.len() < 2 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.alprd missing children" }
+    }
+
+    let left_col = decode_node(
+        seg, arr, node.children[0],
+        blood_vortex.format.DType.Primitive { ptype: left_pt, nullable: true },
+        len,
+    )?
+    let left_codes = left_col.as_u64_vec()?
+    let valid = left_col.valid_mask()
+
+    let right_pt = match ptype {
+        .F32 => blood_vortex.format.PType.U32,
+        _ => blood_vortex.format.PType.U64,
+    }
+    let right_col = decode_node(
+        seg, arr, node.children[1],
+        blood_vortex.format.DType.Primitive { ptype: right_pt, nullable: false },
+        len,
+    )?
+    let right_vals = right_col.as_u64_vec()?
+
+    let left_vals = Vec.with_capacity<u64>(len)
+    for i in 0..len {
+        let code = left_codes[i]
+        left_vals.push(if code < dict.len() { dict[code] } else { 0 })
+    }
+
+    if patches.present && patches.len > 0 {
+        if node.children.len() < 4 {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.alprd missing patch children" }
+        }
+        let p_idx_col = decode_node(
+            seg, arr, node.children[2],
+            blood_vortex.format.DType.Primitive { ptype: patches.indices_pt, nullable: false },
+            patches.len,
+        )?
+        let p_idx = p_idx_col.as_u64_vec()?
+        let p_val_col = decode_node(
+            seg, arr, node.children[3],
+            blood_vortex.format.DType.Primitive { ptype: blood_vortex.format.PType.U16, nullable: false },
+            patches.len,
+        )?
+        let p_vals = p_val_col.as_u64_vec()?
+        for k in 0..patches.len {
+            let idx = p_idx[k] - patches.offset
+            if idx < len {
+                left_vals[idx] = p_vals[k]
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<f64>(len)
+    match ptype {
+        .F32 => {
+            for i in 0..len {
+                let bits = ((left_vals[i] << right_bw) | right_vals[i]).to_u32()
+                out.push(std.f32.from_bits(bits).to_f64())
+            }
+        }
+        _ => {
+            for i in 0..len {
+                let bits = (left_vals[i] << right_bw) | right_vals[i]
+                out.push(std.f64.from_bits(bits))
+            }
+        }
+    }
+    ColumnData.Float64 { values: move out, valid: move valid }
+}
+
+// ============================================================================
+// vortex.onpair (OnPair dictionary string compression)
+// ============================================================================
+
+priv fn decode_onpair(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let dict_size: u64 = 0
+    let codes_len: u64 = 0
+    let dict_offsets_pt = blood_vortex.format.PType.U8
+    let codes_pt = blood_vortex.format.PType.U8
+    let codes_offsets_pt = blood_vortex.format.PType.U8
+
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { let _ = c.read_varint(node.metadata)? }
+            .Some((3, 0)) => { dict_size = c.read_varint(node.metadata)? }
+            .Some((4, 0)) => { codes_len = c.read_varint(node.metadata)? }
+            .Some((5, 0)) => { dict_offsets_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((6, 0)) => { codes_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((7, 0)) => { codes_offsets_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+
+    if node.children.len() < 4 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.onpair missing children" }
+    }
+    let dict_r = get_buf_range(arr, node, 0)?
+    let dict_bytes = seg[dict_r.start..dict_r.start + dict_r.len]
+
+    let do_col = decode_node(
+        seg, arr, node.children[0],
+        blood_vortex.format.DType.Primitive { ptype: dict_offsets_pt, nullable: false },
+        dict_size + 1,
+    )?
+    let dict_offsets = do_col.as_u64_vec()?
+
+    let codes_col = decode_node(
+        seg, arr, node.children[1],
+        blood_vortex.format.DType.Primitive { ptype: codes_pt, nullable: false },
+        codes_len,
+    )?
+    let codes = codes_col.as_u64_vec()?
+
+    let co_col = decode_node(
+        seg, arr, node.children[2],
+        blood_vortex.format.DType.Primitive { ptype: codes_offsets_pt, nullable: false },
+        len + 1,
+    )?
+    let codes_offsets = co_col.as_u64_vec()?
+
+    let valid: Vec<bool> = if node.children.len() >= 5 {
+        decode_validity_child(seg, arr, node.children[4], len)?
+    } else {
+        []
+    }
+
+    let out = Vec.with_capacity<str>(len)
+    let scratch = std.bytes.Bytes.new()
+    for i in 0..len {
+        scratch.clear()
+        let start = codes_offsets[i]
+        let end = codes_offsets[i + 1]
+        if start > end || end > codes.len() {
+            fail blood_vortex.fb.ParseError.Truncated { at: start }
+        }
+        for k in start..end {
+            let tok = codes[k]
+            if tok + 1 >= dict_offsets.len() {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "onpair token out of range" }
+            }
+            let ds = dict_offsets[tok]
+            let de = dict_offsets[tok + 1]
+            if ds > de || de > dict_bytes.len() {
+                fail blood_vortex.fb.ParseError.Truncated { at: ds }
+            }
+            scratch.push_bytes(dict_bytes[ds..de])
+        }
+        let s = try {
+            std.text.from_utf8_slice(scratch.view_of())?
+        } catch {
+            std.Malformed { .. } => fail blood_vortex.fb.ParseError.Invalid { msg: "invalid utf-8 in onpair output" }
+        }
+        out.push(move s)
+    }
+    ColumnData.Str { values: move out, valid: move valid }
+}
+
+// ============================================================================
+// vortex.runend (Run-End Encoding)
+// ============================================================================
+
+priv fn decode_runend(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    dtype: blood_vortex.format.DType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let ends_pt = blood_vortex.format.PType.U8
+    let num_runs: u64 = 0
+    let offset: u64 = 0
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { ends_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((2, 0)) => { num_runs = c.read_varint(node.metadata)? }
+            .Some((3, 0)) => { offset = c.read_varint(node.metadata)? }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+    if node.children.len() < 2 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.runend missing children" }
+    }
+    let ends_col = decode_node(
+        seg, arr, node.children[0],
+        blood_vortex.format.DType.Primitive { ptype: ends_pt, nullable: false },
+        num_runs,
+    )?
+    let ends = ends_col.as_u64_vec()?
+    let vals_col = decode_node(seg, arr, node.children[1], dtype, num_runs)?
+
+    let stop = offset + len
+    match move vals_col {
+        .Int64 { values, valid: vv } => {
+            let out = Vec.with_capacity<i64>(len)
+            let valid: Vec<bool> = []
+            let has_nulls = !vv.is_empty()
+            let prev: u64 = 0
+            for r in 0..num_runs {
+                let end = ends[r]
+                let lo = if prev > offset { prev } else { offset }
+                let hi = if end < stop { end } else { stop }
+                if hi > lo {
+                    let v = values[r]
+                    let ok = !has_nulls || vv[r]
+                    for _ in lo..hi {
+                        out.push(v)
+                        if has_nulls { valid.push(ok) }
+                    }
+                }
+                prev = end
+            }
+            ColumnData.Int64 { values: move out, valid: move valid }
+        }
+        .UInt64 { values, valid: vv } => {
+            let out = Vec.with_capacity<u64>(len)
+            let valid: Vec<bool> = []
+            let has_nulls = !vv.is_empty()
+            let prev: u64 = 0
+            for r in 0..num_runs {
+                let end = ends[r]
+                let lo = if prev > offset { prev } else { offset }
+                let hi = if end < stop { end } else { stop }
+                if hi > lo {
+                    let v = values[r]
+                    let ok = !has_nulls || vv[r]
+                    for _ in lo..hi {
+                        out.push(v)
+                        if has_nulls { valid.push(ok) }
+                    }
+                }
+                prev = end
+            }
+            ColumnData.UInt64 { values: move out, valid: move valid }
+        }
+        .Float64 { values, valid: vv } => {
+            let out = Vec.with_capacity<f64>(len)
+            let valid: Vec<bool> = []
+            let has_nulls = !vv.is_empty()
+            let prev: u64 = 0
+            for r in 0..num_runs {
+                let end = ends[r]
+                let lo = if prev > offset { prev } else { offset }
+                let hi = if end < stop { end } else { stop }
+                if hi > lo {
+                    let v = values[r]
+                    let ok = !has_nulls || vv[r]
+                    for _ in lo..hi {
+                        out.push(v)
+                        if has_nulls { valid.push(ok) }
+                    }
+                }
+                prev = end
+            }
+            ColumnData.Float64 { values: move out, valid: move valid }
+        }
+        .Bool { values, valid: vv } => {
+            let out = Vec.with_capacity<bool>(len)
+            let valid: Vec<bool> = []
+            let has_nulls = !vv.is_empty()
+            let prev: u64 = 0
+            for r in 0..num_runs {
+                let end = ends[r]
+                let lo = if prev > offset { prev } else { offset }
+                let hi = if end < stop { end } else { stop }
+                if hi > lo {
+                    let v = values[r]
+                    let ok = !has_nulls || vv[r]
+                    for _ in lo..hi {
+                        out.push(v)
+                        if has_nulls { valid.push(ok) }
+                    }
+                }
+                prev = end
+            }
+            ColumnData.Bool { values: move out, valid: move valid }
+        }
+        .Str { values, valid: vv } => {
+            let out = Vec.with_capacity<str>(len)
+            let valid: Vec<bool> = []
+            let has_nulls = !vv.is_empty()
+            let prev: u64 = 0
+            for r in 0..num_runs {
+                let end = ends[r]
+                let lo = if prev > offset { prev } else { offset }
+                let hi = if end < stop { end } else { stop }
+                if hi > lo {
+                    let ok = !has_nulls || vv[r]
+                    for _ in lo..hi {
+                        out.push(values[r].clone())
+                        if has_nulls { valid.push(ok) }
+                    }
+                }
+                prev = end
+            }
+            ColumnData.Str { values: move out, valid: move valid }
+        }
+    }
+}
+
+// ============================================================================
+// vortex.masked
+// ============================================================================
+
+priv fn apply_mask(move col: ColumnData, mask: [bool]) -> ColumnData {
+    if mask.is_empty() {
+        return move col
+    }
+    match move col {
+        .Int64 { values, valid } => {
+            let out_v = Vec.with_capacity<bool>(mask.len())
+            for i in 0..mask.len() {
+                out_v.push(mask[i] && (valid.is_empty() || valid[i]))
+            }
+            ColumnData.Int64 { values: move values, valid: move out_v }
+        }
+        .UInt64 { values, valid } => {
+            let out_v = Vec.with_capacity<bool>(mask.len())
+            for i in 0..mask.len() {
+                out_v.push(mask[i] && (valid.is_empty() || valid[i]))
+            }
+            ColumnData.UInt64 { values: move values, valid: move out_v }
+        }
+        .Float64 { values, valid } => {
+            let out_v = Vec.with_capacity<bool>(mask.len())
+            for i in 0..mask.len() {
+                out_v.push(mask[i] && (valid.is_empty() || valid[i]))
+            }
+            ColumnData.Float64 { values: move values, valid: move out_v }
+        }
+        .Bool { values, valid } => {
+            let out_v = Vec.with_capacity<bool>(mask.len())
+            for i in 0..mask.len() {
+                out_v.push(mask[i] && (valid.is_empty() || valid[i]))
+            }
+            ColumnData.Bool { values: move values, valid: move out_v }
+        }
+        .Str { values, valid } => {
+            let out_v = Vec.with_capacity<bool>(mask.len())
+            for i in 0..mask.len() {
+                out_v.push(mask[i] && (valid.is_empty() || valid[i]))
+            }
+            ColumnData.Str { values: move values, valid: move out_v }
+        }
+    }
+}
+
+priv fn decode_masked(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    dtype: blood_vortex.format.DType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    if node.children.is_empty() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.masked missing child" }
+    }
+    let child = decode_node(seg, arr, node.children[0], dtype, len)?
+    if node.children.len() >= 2 {
+        let mask = decode_validity_child(seg, arr, node.children[1], len)?
+        return apply_mask(move child, mask)
+    }
+    move child
+}
+
+// ============================================================================
+// vortex.sparse
+// ============================================================================
+
+priv fn decode_sparse(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    dtype: blood_vortex.format.DType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let patches = PatchesMeta {
+        present: false,
+        len: 0,
+        offset: 0,
+        indices_pt: blood_vortex.format.PType.U8,
+        has_chunk_offsets: false,
+    }
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(node.metadata)?
+                patches = parse_patches_meta(node.metadata[s..e])?
+            }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+
+    let base = decode_constant(seg, arr, node, dtype, len)?
+    if !patches.present || patches.len == 0 {
+        return move base
+    }
+    if node.children.len() < 2 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.sparse missing patch children" }
+    }
+
+    let idx_col = decode_node(
+        seg, arr, node.children[0],
+        blood_vortex.format.DType.Primitive { ptype: patches.indices_pt, nullable: false },
+        patches.len,
+    )?
+    let p_idx = idx_col.as_u64_vec()?
+    let val_col = decode_node(seg, arr, node.children[1], dtype, patches.len)?
+
+    match (move base, move val_col) {
+        (.Int64 { values, valid }, .Int64 { values: pv, valid: pval }) => {
+            if valid.is_empty() && !pval.is_empty() {
+                for _ in 0..len { valid.push(true) }
+            }
+            for k in 0..patches.len {
+                let pos = p_idx[k] - patches.offset
+                if pos < len {
+                    values[pos] = pv[k]
+                    if !valid.is_empty() {
+                        valid[pos] = pval.is_empty() || pval[k]
+                    }
+                }
+            }
+            ColumnData.Int64 { values: move values, valid: move valid }
+        }
+        (.UInt64 { values, valid }, .UInt64 { values: pv, valid: pval }) => {
+            if valid.is_empty() && !pval.is_empty() {
+                for _ in 0..len { valid.push(true) }
+            }
+            for k in 0..patches.len {
+                let pos = p_idx[k] - patches.offset
+                if pos < len {
+                    values[pos] = pv[k]
+                    if !valid.is_empty() {
+                        valid[pos] = pval.is_empty() || pval[k]
+                    }
+                }
+            }
+            ColumnData.UInt64 { values: move values, valid: move valid }
+        }
+        (.Float64 { values, valid }, .Float64 { values: pv, valid: pval }) => {
+            if valid.is_empty() && !pval.is_empty() {
+                for _ in 0..len { valid.push(true) }
+            }
+            for k in 0..patches.len {
+                let pos = p_idx[k] - patches.offset
+                if pos < len {
+                    values[pos] = pv[k]
+                    if !valid.is_empty() {
+                        valid[pos] = pval.is_empty() || pval[k]
+                    }
+                }
+            }
+            ColumnData.Float64 { values: move values, valid: move valid }
+        }
+        (.Bool { values, valid }, .Bool { values: pv, valid: pval }) => {
+            if valid.is_empty() && !pval.is_empty() {
+                for _ in 0..len { valid.push(true) }
+            }
+            for k in 0..patches.len {
+                let pos = p_idx[k] - patches.offset
+                if pos < len {
+                    values[pos] = pv[k]
+                    if !valid.is_empty() {
+                        valid[pos] = pval.is_empty() || pval[k]
+                    }
+                }
+            }
+            ColumnData.Bool { values: move values, valid: move valid }
+        }
+        (.Str { values, valid }, .Str { values: pv, valid: pval }) => {
+            if valid.is_empty() && !pval.is_empty() {
+                for _ in 0..len { valid.push(true) }
+            }
+            for k in 0..patches.len {
+                let pos = p_idx[k] - patches.offset
+                if pos < len {
+                    values[pos] = pv[k].clone()
+                    if !valid.is_empty() {
+                        valid[pos] = pval.is_empty() || pval[k]
+                    }
+                }
+            }
+            ColumnData.Str { values: move values, valid: move valid }
+        }
+        _ => fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.sparse fill/patch type mismatch" }
+    }
+}
+
+// ============================================================================
+// vortex.datetimeparts
+// ============================================================================
+
+priv fn decode_datetimeparts(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    dtype: blood_vortex.format.DType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let days_pt = blood_vortex.format.PType.U8
+    let secs_pt = blood_vortex.format.PType.U8
+    let subs_pt = blood_vortex.format.PType.U8
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { days_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((2, 0)) => { secs_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((3, 0)) => { subs_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+    if node.children.len() < 3 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.datetimeparts missing children" }
+    }
+    let days_col = decode_node(
+        seg, arr, node.children[0],
+        blood_vortex.format.DType.Primitive { ptype: days_pt, nullable: true },
+        len,
+    )?
+    let days = days_col.as_i64_vec()?
+    let valid = days_col.valid_mask()
+
+    let secs_col = decode_node(
+        seg, arr, node.children[1],
+        blood_vortex.format.DType.Primitive { ptype: secs_pt, nullable: false },
+        len,
+    )?
+    let secs = secs_col.as_i64_vec()?
+
+    let subs_col = decode_node(
+        seg, arr, node.children[2],
+        blood_vortex.format.DType.Primitive { ptype: subs_pt, nullable: false },
+        len,
+    )?
+    let subs = subs_col.as_i64_vec()?
+
+    // TimeUnit from Extension metadata[0]: 0=ns, 1=us, 2=ms, 3=s (default ms=2)
+    let sub_per_sec: i64 = match dtype {
+        .Extension { metadata, .. } => {
+            let tu = if metadata.is_empty() { 2u8 } else { metadata[0] }
+            match tu {
+                0 => 1_000_000_000,
+                1 => 1_000_000,
+                2 => 1_000,
+                _ => 1,
+            }
+        }
+        _ => 1_000,
+    }
+    let sec_per_day: i64 = 86_400
+
+    let out = Vec.with_capacity<i64>(len)
+    for i in 0..len {
+        let ts = (days[i] * sec_per_day + secs[i]) * sub_per_sec + subs[i]
+        out.push(ts)
+    }
+    ColumnData.Int64 { values: move out, valid: move valid }
+}
+
+// ============================================================================
+// vortex.zstd (Zstd-compressed UTF-8/Binary frames with optional dictionary)
+// ============================================================================
+
+priv fn decode_zstd(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    let dict_size: u64 = 0
+    let frame_uncomp_sizes: Vec<u64> = []
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 0)) => { dict_size = c.read_varint(node.metadata)? }
+            .Some((2, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(node.metadata)?
+                let fb_sub = node.metadata[s..e]
+                let fc = blood_vortex.fb.ProtoCursor.new()
+                let usz: u64 = 0
+                loop {
+                    match fc.next_tag(fb_sub)? {
+                        .None => break,
+                        .Some((1, 0)) => { usz = fc.read_varint(fb_sub)? }
+                        .Some((_, w)) => fc.skip_field(fb_sub, w)?
+                    }
+                }
+                frame_uncomp_sizes.push(usz)
+            }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+
+    let valid: Vec<bool> = if !node.children.is_empty() {
+        decode_validity_child(seg, arr, node.children[0], len)?
+    } else {
+        []
+    }
+
+    let has_dict = dict_size > 0
+    let first_frame_buf: u64 = if has_dict { 1 } else { 0 }
+    let zdict: Option<std.compress.zstd.Dict> = if has_dict {
+        let dr = get_buf_range(arr, node, 0)?
+        let raw_dict = seg[dr.start..dr.start + dr.len]
+        let parsed = try {
+            std.compress.zstd.Dict.parse(raw_dict)?
+        } catch {
+            std.compress.zstd.Error.BadMagic
+            | std.compress.zstd.Error.Corrupt
+            | std.compress.zstd.Error.OutputTooLarge
+            | std.compress.zstd.Error.UnsupportedDict
+            | std.compress.zstd.Error.DictMismatch
+            | std.compress.zstd.Error.WindowTooLarge
+            | std.compress.zstd.Error.ChecksumMismatch
+            | std.compress.zstd.Error.Truncated => {
+                std.compress.zstd.Dict.raw_content(raw_dict)
+            }
+        }
+        .Some(move parsed)
+    } else {
+        .None
+    }
+
+    // Decompress all frames and parse [u32_le len][bytes] for each valid value
+    let valid_strings: Vec<str> = []
+    let nbufs = node.buffer_indices.len()
+    for bi in first_frame_buf..nbufs {
+        let fr = get_buf_range(arr, node, bi)?
+        let fbytes = seg[fr.start..fr.start + fr.len]
+        let fidx = bi - first_frame_buf
+        let max_out: u64 = if fidx < frame_uncomp_sizes.len() && frame_uncomp_sizes[fidx] > 0 {
+            frame_uncomp_sizes[fidx] + 64
+        } else {
+            64 * 1024 * 1024
+        }
+        let decomp = try {
+            match zdict {
+                .Some(d) => std.compress.zstd.decompress_with_dict(fbytes, d, max_out)?,
+                .None => std.compress.zstd.decompress(fbytes, max_out)?,
+            }
+        } catch {
+            std.compress.zstd.Error.BadMagic
+            | std.compress.zstd.Error.Corrupt
+            | std.compress.zstd.Error.OutputTooLarge
+            | std.compress.zstd.Error.UnsupportedDict
+            | std.compress.zstd.Error.DictMismatch
+            | std.compress.zstd.Error.WindowTooLarge
+            | std.compress.zstd.Error.ChecksumMismatch
+            | std.compress.zstd.Error.Truncated => {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.zstd decompression failed" }
+            }
+        }
+        let p: u64 = 0
+        loop {
+            if p >= decomp.len() { break }
+            let slen = blood_vortex.fb.read_u32_le(decomp, p)?.to_u64()
+            let start = p + 4
+            let end = start + slen
+            if end > decomp.len() {
+                fail blood_vortex.fb.ParseError.Truncated { at: start }
+            }
+            let s = try {
+                std.text.from_utf8_slice(decomp[start..end])?
+            } catch {
+                std.Malformed { .. } => fail blood_vortex.fb.ParseError.Invalid { msg: "invalid utf-8 in vortex.zstd" }
+            }
+            valid_strings.push(move s)
+            p = end
+        }
+    }
+
+    if valid.is_empty() {
+        if valid_strings.len() != len {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.zstd decoded row count mismatch" }
+        }
+        return ColumnData.Str { values: move valid_strings, valid: [] }
+    }
+    if valid.len() != len {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.zstd validity length mismatch" }
+    }
+    let out = Vec.with_capacity<str>(len)
+    let vi: u64 = 0
+    for i in 0..len {
+        if valid[i] {
+            if vi >= valid_strings.len() {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.zstd frame missing valid values" }
+            }
+            out.push(valid_strings[vi].clone())
+            vi = vi + 1
+        } else {
+            out.push("")
+        }
+    }
+    if vi != valid_strings.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.zstd frame had trailing values" }
+    }
+    ColumnData.Str { values: move out, valid: move valid }
+}
+
+// ============================================================================
+// Recursive ArrayNode dispatcher
+// ============================================================================
+
+pub fn decode_node(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    dtype: blood_vortex.format.DType,
+    len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    if node.encoding == "vortex.shared" {
+        return decode_node(seg, arr, node.children[0], dtype, len)?
+    }
+    if node.encoding == "vortex.ext" || node.encoding == "vortex.timestamp" {
+        let inner_dt = match dtype {
+            .Extension { storage, .. } if !storage.is_empty() => storage[0].clone(),
+            _ => dtype.clone(),
+        }
+        return decode_node(seg, arr, node.children[0], inner_dt, len)?
+    }
+    if node.encoding == "vortex.datetimeparts" {
+        return decode_datetimeparts(seg, arr, node, dtype, len)?
+    }
+    if node.encoding == "vortex.runend" {
+        return decode_runend(seg, arr, node, dtype, len)?
+    }
+    if node.encoding == "vortex.masked" {
+        return decode_masked(seg, arr, node, dtype, len)?
+    }
+    if node.encoding == "vortex.sparse" {
+        return decode_sparse(seg, arr, node, dtype, len)?
+    }
+    let eff_dtype = match dtype {
+        .Extension { storage, .. } if !storage.is_empty() => storage[0].clone(),
+        _ => dtype.clone(),
+    }
+    if node.encoding == "vortex.primitive" {
+        let blood_vortex.format.DType.Primitive { ptype, .. } = eff_dtype else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.primitive requires Primitive dtype" }
+        }
+        return decode_primitive(seg, arr, node, ptype, len)?
+    }
+    if node.encoding == "vortex.bool" {
+        return decode_bool(seg, arr, node, len)?
+    }
+    if node.encoding == "vortex.constant" {
+        return decode_constant(seg, arr, node, eff_dtype, len)?
+    }
+    if node.encoding == "vortex.sequence" {
+        let blood_vortex.format.DType.Primitive { ptype, .. } = eff_dtype else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.sequence requires Primitive dtype" }
+        }
+        return decode_sequence(node, ptype, len)?
+    }
+    if node.encoding == "vortex.varbinview" {
+        return decode_varbinview(seg, arr, node, len)?
+    }
+    if node.encoding == "vortex.fsst" {
+        return decode_fsst(seg, arr, node, len)?
+    }
+    if node.encoding == "vortex.dict" {
+        return decode_dict(seg, arr, node, eff_dtype, len)?
+    }
+    if node.encoding == "fastlanes.bitpacked" {
+        let blood_vortex.format.DType.Primitive { ptype, .. } = eff_dtype else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "fastlanes.bitpacked requires Primitive dtype" }
+        }
+        return decode_bitpacked_v1(seg, arr, node, ptype, len)?
+    }
+    if node.encoding == "fastlanes.bitpacked.v2" {
+        let blood_vortex.format.DType.Primitive { ptype, .. } = eff_dtype else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "fastlanes.bitpacked.v2 requires Primitive dtype" }
+        }
+        return decode_bitpacked_v2(seg, arr, node, ptype, len)?
+    }
+    if node.encoding == "fastlanes.for" {
+        let blood_vortex.format.DType.Primitive { ptype, .. } = eff_dtype else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "fastlanes.for requires Primitive dtype" }
+        }
+        return decode_for_v1(seg, arr, node, ptype, len)?
+    }
+    if node.encoding == "fastlanes.for.v2" {
+        let blood_vortex.format.DType.Primitive { ptype, .. } = eff_dtype else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "fastlanes.for.v2 requires Primitive dtype" }
+        }
+        return decode_for_v2(seg, arr, node, ptype, len)?
+    }
+    if node.encoding == "vortex.alp" {
+        let blood_vortex.format.DType.Primitive { ptype, .. } = eff_dtype else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.alp requires Primitive dtype" }
+        }
+        return decode_alp(seg, arr, node, ptype, len)?
+    }
+    if node.encoding == "vortex.alprd" {
+        let blood_vortex.format.DType.Primitive { ptype, .. } = eff_dtype else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.alprd requires Primitive dtype" }
+        }
+        return decode_alprd(seg, arr, node, ptype, len)?
+    }
+    if node.encoding == "vortex.onpair" {
+        return decode_onpair(seg, arr, node, len)?
+    }
+    if node.encoding == "vortex.zstd" {
+        return decode_zstd(seg, arr, node, len)?
+    }
+    fail blood_vortex.fb.ParseError.Unsupported { msg: "unsupported array encoding: ${node.encoding}" }
+}
+
+// ============================================================================
+// Layout walker: vortex.flat, vortex.zoned(.v2), vortex.chunked, vortex.struct
+// ============================================================================
+
+pub fn decode_column_layout(
+    file: [u8],
+    footer: blood_vortex.format.Footer,
+    layout: blood_vortex.format.Layout,
+    dtype: blood_vortex.format.DType,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    if layout.encoding == "vortex.flat" {
+        if layout.segments.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.flat layout missing segment" }
+        }
+        let seg_id = layout.segments[0].to_u64()
+        if seg_id >= footer.segment_specs.len() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "segment id out of bounds" }
+        }
+        let spec = footer.segment_specs[seg_id]
+        let seg = file[spec.offset..spec.offset + spec.length.to_u64()]
+        let arr = blood_vortex.format.parse_serialized_array(seg, footer.array_specs)?
+        return decode_node(seg, arr, arr.root, dtype, layout.row_count)?
+    }
+    if layout.encoding == "vortex.zoned.v2" || layout.encoding == "vortex.zoned" || layout.encoding == "vortex.stats" {
+        if layout.children.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "zoned layout missing data child" }
+        }
+        return decode_column_layout(file, footer, layout.children[0], dtype)?
+    }
+    if layout.encoding == "vortex.dict" {
+        if layout.children.len() < 2 {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.dict layout missing children" }
+        }
+        let codes_pt = blood_vortex.format.PType.U8
+        let c = blood_vortex.fb.ProtoCursor.new()
+        loop {
+            match c.next_tag(layout.metadata)? {
+                .None => break,
+                .Some((1, 0)) => { codes_pt = blood_vortex.format.ptype_from_u8(c.read_varint(layout.metadata)?.to_u8())? }
+                .Some((_, w)) => c.skip_field(layout.metadata, w)?
+            }
+        }
+        let values_col = decode_column_layout(file, footer, layout.children[0], dtype)?
+        let codes_col = decode_column_layout(
+            file, footer, layout.children[1],
+            blood_vortex.format.DType.Primitive { ptype: codes_pt, nullable: true },
+        )?
+        let codes = codes_col.as_u64_vec()?
+        let codes_valid = codes_col.valid_mask()
+        return gather_dict(codes, codes_valid, move values_col)
+    }
+    if layout.encoding == "vortex.chunked" {
+        if layout.children.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "empty chunked layout" }
+        }
+        let acc = decode_column_layout(file, footer, layout.children[0], dtype)?
+        for i in 1..layout.children.len() {
+            let chunk = decode_column_layout(file, footer, layout.children[i], dtype)?
+            acc = append_column(move acc, move chunk)?
+        }
+        return move acc
+    }
+    fail blood_vortex.fb.ParseError.Unsupported { msg: "unsupported layout encoding: ${layout.encoding}" }
+}
+
+pub fn read_table(file: [u8]) -> TableData fails { blood_vortex.fb.ParseError } {
+    let meta = blood_vortex.format.parse_vortex_meta(file)?
+    let blood_vortex.format.DType.Struct { names, dtypes, .. } = meta.dtype else {
+        fail blood_vortex.fb.ParseError.Unsupported { msg: "root dtype must be Struct" }
+    }
+    if meta.layout.encoding != "vortex.struct" {
+        fail blood_vortex.fb.ParseError.Unsupported { msg: "root layout must be vortex.struct, got ${meta.layout.encoding}" }
+    }
+
+    let dtype_labels: Vec<str> = []
+    let columns: Vec<ColumnData> = []
+    for i in 0..names.len() {
+        dtype_labels.push(dtypes[i].label())
+        let col = decode_column_layout(file, meta.footer, meta.layout.children[i], dtypes[i])?
+        columns.push(move col)
+    }
+
+    TableData {
+        row_count: meta.layout.row_count,
+        names: move names,
+        dtypes: move dtype_labels,
+        columns: move columns,
+    }
+}
+
+test "decode self-contained multi-chunk vortex table" {
+    let schema: Vec<blood_vortex.writer.ColumnSpec> = [
+        blood_vortex.writer.ColumnSpec { name: "id", kind: .Int64, nullable: false },
+        blood_vortex.writer.ColumnSpec { name: "score", kind: .Float64, nullable: true },
+        blood_vortex.writer.ColumnSpec { name: "city", kind: .Utf8, nullable: true },
+        blood_vortex.writer.ColumnSpec { name: "active", kind: .Bool, nullable: true },
+    ]
+    let w = blood_vortex.writer.VortexWriter.new(move schema)
+    w.write_chunk([
+        ColumnData.Int64 { values: [1, 2, 3, 4], valid: [] },
+        ColumnData.Float64 { values: [10.5, 0.0, 30.0, 40.75], valid: [true, false, true, true] },
+        ColumnData.Str { values: ["oslo", "bergen", "oslo", "oslo"], valid: [true, true, false, true] },
+        ColumnData.Bool { values: [true, false, true, false], valid: [] },
+    ])?
+    w.write_chunk([
+        ColumnData.Int64 { values: [5, 6], valid: [] },
+        ColumnData.Float64 { values: [50.5, 60.0], valid: [] },
+        ColumnData.Str { values: ["trondheim", "oslo"], valid: [] },
+        ColumnData.Bool { values: [false, true], valid: [] },
+    ])?
+    let data = w.finish([])
+    let tbl = read_table(data)?
+    assert tbl.row_count == 6
+    assert tbl.columns.len() == 4
+
+    let ColumnData.Int64 { values: ids, .. } = tbl.columns[0] else { assert false; return }
+    assert ids.len() == 6
+    assert ids[0] == 1
+    assert ids[5] == 6
+
+    let ColumnData.Float64 { values: scores, valid: sv } = tbl.columns[1] else { assert false; return }
+    assert scores[0] == 10.5
+    assert sv[1] == false
+    assert sv[4] == true
+    assert scores[5] == 60.0
+
+    let ColumnData.Str { values: cities, valid: cv } = tbl.columns[2] else { assert false; return }
+    assert cities[0] == "oslo"
+    assert cities[1] == "bergen"
+    assert cv[2] == false
+    assert cities[4] == "trondheim"
+
+    let ColumnData.Bool { values: flags, .. } = tbl.columns[3] else { assert false; return }
+    assert flags[0] == true
+    assert flags[5] == true
+}
+
+test "fastlanes index bijection across all primitive widths" {
+    for t_bits in [8u64, 16u64, 32u64, 64u64] {
+        let lanes = 1024 / t_bits
+        let seen = Vec.filled<bool>(1024, false)
+        for lane in 0..lanes {
+            for row in 0..t_bits {
+                let idx = fl_index(row, lane)
+                assert idx < 1024
+                assert !seen[idx]
+                seen[idx] = true
+            }
+        }
+    }
+}

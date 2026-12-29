@@ -1,0 +1,800 @@
+namespace blood_vortex.writer
+
+@derive(Copy, Eq)
+pub enum ColumnKind {
+    Int16
+    Int64
+    TimestampMillis
+    Float64
+    Bool
+    Utf8
+}
+
+pub struct ColumnSpec {
+    pub name: str
+    pub kind: ColumnKind
+    pub nullable: bool
+}
+
+@derive(Copy)
+priv struct ChunkSeg {
+    pub segment_id: u32
+    pub rows: u64
+}
+
+pub struct VortexWriter {
+    pub schema: Vec<ColumnSpec>
+    pub out: std.bytes.Bytes
+    pub array_specs: Vec<str>
+    pub array_spec_map: Map<str, u16>
+    pub layout_specs: Vec<str>
+    pub layout_spec_map: Map<str, u16>
+    pub segment_specs: Vec<blood_vortex.format.SegmentSpec>
+    pub col_chunks: Vec<Vec<ChunkSeg>>
+    pub total_rows: u64
+}
+
+pub fn VortexWriter.new(move schema: Vec<ColumnSpec>) -> VortexWriter {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    // Leading 8-byte header: "VTXF" + 4 zero bytes for 8-byte alignment
+    out.push_str("VTXF")
+    out.push_u32_le(0)
+
+    let col_chunks: Vec<Vec<ChunkSeg>> = []
+    for _ in 0..schema.len() {
+        col_chunks.push([])
+    }
+
+    VortexWriter {
+        schema: move schema,
+        out: move out,
+        array_specs: [],
+        array_spec_map: Map.new<str, u16>(),
+        layout_specs: [],
+        layout_spec_map: Map.new<str, u16>(),
+        segment_specs: [],
+        col_chunks: move col_chunks,
+        total_rows: 0,
+    }
+}
+
+priv fn VortexWriter.intern_array_spec(mut w: VortexWriter, id: str) -> u16 {
+    match w.array_spec_map.lookup(id) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = w.array_specs.len().to_u16()
+            w.array_specs.push(id.clone())
+            w.array_spec_map.insert(id.clone(), idx)
+            idx
+        }
+    }
+}
+
+priv fn VortexWriter.intern_layout_spec(mut w: VortexWriter, id: str) -> u16 {
+    match w.layout_spec_map.lookup(id) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = w.layout_specs.len().to_u16()
+            w.layout_specs.push(id.clone())
+            w.layout_spec_map.insert(id.clone(), idx)
+            idx
+        }
+    }
+}
+
+priv fn VortexWriter.align_out(mut w: VortexWriter, align: u64) {
+    let rem = w.out.len() % align
+    if rem != 0 {
+        for _ in 0..(align - rem) {
+            w.out.push_byte(0)
+        }
+    }
+}
+
+priv fn VortexWriter.write_segment(mut w: VortexWriter, bytes: [u8], align_exp: u8) -> u32 {
+    let align = 1u64 << align_exp.to_u64()
+    w.align_out(align)
+    let offset = w.out.len()
+    w.out.push_bytes(bytes)
+    let seg_id = w.segment_specs.len().to_u32()
+    w.segment_specs.push(blood_vortex.format.SegmentSpec {
+        offset,
+        length: bytes.len().to_u32(),
+        alignment_exponent: align_exp,
+    })
+    seg_id
+}
+
+priv fn VortexWriter.write_postscript_segment(
+    mut w: VortexWriter,
+    bytes: [u8],
+    align_exp: u8,
+) -> blood_vortex.format.SegmentSpec {
+    let align = 1u64 << align_exp.to_u64()
+    w.align_out(align)
+    let offset = w.out.len()
+    w.out.push_bytes(bytes)
+    blood_vortex.format.SegmentSpec {
+        offset,
+        length: bytes.len().to_u32(),
+        alignment_exponent: align_exp,
+    }
+}
+
+// ============================================================================
+// SerializedArray builder: [padding][buf0]...[flatbuffer Array][u32 fb_len]
+// ============================================================================
+
+priv struct SerBuf {
+    pub bytes: Vec<u8>
+    pub align_exp: u8
+}
+
+priv struct SerNode {
+    pub encoding: u16
+    pub metadata: Vec<u8>
+    pub children: Vec<SerNode>
+    pub buffer_indices: Vec<u16>
+}
+
+priv fn write_ser_node(mut fb: blood_vortex.fb_write.FbBuilder, node: SerNode) -> u64 {
+    let meta_off = if !node.metadata.is_empty() {
+        fb.create_bytes(node.metadata)
+    } else {
+        0
+    }
+    let children_off = if !node.children.is_empty() {
+        let ch_offs: Vec<u64> = []
+        for ch in node.children {
+            ch_offs.push(write_ser_node(mut fb, ch))
+        }
+        fb.create_offset_vec(ch_offs)
+    } else {
+        0
+    }
+    let bufs_off = if !node.buffer_indices.is_empty() {
+        fb.create_u16_vec(node.buffer_indices)
+    } else {
+        0
+    }
+    fb.start_table()
+    fb.add_u16(0, node.encoding, 0)
+    if meta_off != 0 { fb.add_offset(1, meta_off) }
+    if children_off != 0 { fb.add_offset(2, children_off) }
+    if bufs_off != 0 { fb.add_offset(3, bufs_off) }
+    fb.end_table()
+}
+
+priv fn pack_serialized_array(root: SerNode, buffers: Vec<SerBuf>) -> (Vec<u8>, u8) {
+    let seg = std.bytes.Bytes.new()
+    let paddings: Vec<u16> = []
+    let max_align_exp: u8 = 3 // minimum 8-byte alignment for FlatBuffers
+    for b in buffers {
+        if b.align_exp > max_align_exp { max_align_exp = b.align_exp }
+        let align = 1u64 << b.align_exp.to_u64()
+        let rem = seg.len() % align
+        let pad: u64 = if rem == 0 { 0 } else { align - rem }
+        for _ in 0..pad { seg.push_byte(0) }
+        paddings.push(pad.to_u16())
+        seg.push_bytes(b.bytes)
+    }
+
+    // Build Array FlatBuffer
+    let fb = blood_vortex.fb_write.FbBuilder.new()
+    let root_off = write_ser_node(mut fb, root)
+
+    // Vector of 8-byte Buffer structs:
+    // padding: u16 @0, alignment_exponent: u8 @2, compression: u8 @3, length: u32 @4
+    let bufs_vec_off: u64 = if !buffers.is_empty() {
+        fb.align(4, buffers.len() * 8)
+        let i = buffers.len()
+        loop {
+            if i == 0 { break }
+            i = i - 1
+            fb.push_u32(buffers[i].bytes.len().to_u32())
+            fb.push_u8(0) // Compression::None
+            fb.push_u8(buffers[i].align_exp)
+            fb.push_u16(paddings[i])
+        }
+        fb.push_u32(buffers.len().to_u32())
+        fb.offset()
+    } else {
+        0
+    }
+
+    fb.start_table()
+    fb.add_offset(0, root_off)
+    if bufs_vec_off != 0 { fb.add_offset(1, bufs_vec_off) }
+    let arr_off = fb.end_table()
+    let fb_bytes = fb.finish(arr_off)
+
+    // Align flatbuffer start to 4 bytes? Vortex reads seg[len - 4 - fb_len .. len - 4],
+    // so appending fb_bytes directly + u32 fb_len works with exact alignment.
+    seg.push_bytes(fb_bytes)
+    seg.push_u32_le(fb_bytes.len().to_u32())
+    (std.bytes.Bytes.into_vec(move seg), max_align_exp)
+}
+
+priv fn pack_bool_bits(bits: [bool]) -> Vec<u8> {
+    let nbytes = (bits.len() + 7) / 8
+    let out = Vec.filled<u8>(nbytes, 0)
+    for i in 0..bits.len() {
+        if bits[i] {
+            out[i / 8] = out[i / 8] | (1u8 << (i % 8).to_u8())
+        }
+    }
+    move out
+}
+
+priv fn has_any_null(valid: [bool]) -> bool {
+    for v in valid {
+        if !v { return true }
+    }
+    false
+}
+
+priv fn all_null(valid: [bool]) -> bool {
+    if valid.is_empty() { return false }
+    for v in valid {
+        if v { return false }
+    }
+    true
+}
+
+priv fn make_validity_child(
+    mut w: VortexWriter,
+    valid: [bool],
+    mut bufs: Vec<SerBuf>,
+) -> Vec<SerNode> {
+    if !has_any_null(valid) {
+        return []
+    }
+    let bool_enc = w.intern_array_spec("vortex.bool")
+    let bidx = bufs.len().to_u16()
+    bufs.push(SerBuf { bytes: pack_bool_bits(valid), align_exp: 0 })
+    [SerNode { encoding: bool_enc, metadata: [], children: [], buffer_indices: [bidx] }]
+}
+
+priv fn encode_varbinview_node(
+    mut w: VortexWriter,
+    values: [str],
+    valid: [bool],
+    mut bufs: Vec<SerBuf>,
+) -> SerNode {
+    let vbv_enc = w.intern_array_spec("vortex.varbinview")
+    let data_buf = std.bytes.Bytes.new()
+    let views_buf = std.bytes.Bytes.with_capacity(values.len() * 16)
+    let has_data = false
+
+    for i in 0..values.len() {
+        let s = if !valid.is_empty() && !valid[i] { "" } else { values[i] }
+        let slen = s.len()
+        views_buf.push_u32_le(slen.to_u32())
+        if slen <= 12 {
+            views_buf.push_str(s)
+            for _ in slen..12 { views_buf.push_byte(0) }
+        } else {
+            has_data = true
+            let off = data_buf.len().to_u32()
+            data_buf.push_str(s)
+            // 4-byte prefix
+            for k in 0..4 { views_buf.push_byte(s.byte(k)) }
+            views_buf.push_u32_le(0) // buf_idx = 0
+            views_buf.push_u32_le(off)
+        }
+    }
+
+    let b_indices: Vec<u16> = []
+    if has_data {
+        let d_idx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move data_buf), align_exp: 0 })
+        b_indices.push(d_idx)
+    }
+    let v_idx = bufs.len().to_u16()
+    bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move views_buf), align_exp: 4 }) // 16-byte aligned views!
+    b_indices.push(v_idx)
+
+    let children = make_validity_child(mut w, valid, mut bufs)
+    SerNode {
+        encoding: vbv_enc,
+        metadata: [],
+        children: move children,
+        buffer_indices: move b_indices,
+    }
+}
+
+priv fn VortexWriter.encode_column_chunk(
+    mut w: VortexWriter,
+    spec: ColumnSpec,
+    col: blood_vortex.decode.ColumnData,
+) -> (Vec<u8>, u8) fails { blood_vortex.fb.ParseError } {
+    let bufs: Vec<SerBuf> = []
+    let root = match (spec.kind, col) {
+        (.Int16 | .Int64 | .TimestampMillis, .Int64 { values, valid }) => {
+            if !values.is_empty() && all_null(valid) {
+                let const_enc = w.intern_array_spec("vortex.constant")
+                bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 })
+                SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
+            } else {
+                // Check if constant (all valid and equal)
+                let is_const = !values.is_empty() && !has_any_null(valid)
+                if is_const {
+                    let first = values[0]
+                    for v in values {
+                        if v != first { is_const = false; break }
+                    }
+                }
+                let node = if is_const {
+                    let const_enc = w.intern_array_spec("vortex.constant")
+                    bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_i64(values[0]), align_exp: 0 })
+                    SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
+                } else {
+                    let prim_enc = w.intern_array_spec("vortex.primitive")
+                    let raw = std.bytes.Bytes.new()
+                    let align_exp: u8 = match spec.kind {
+                        .Int16 => {
+                            for v in values { raw.push_u16_le(v.to_i16().to_u16()) }
+                            1
+                        }
+                        _ => {
+                            for v in values { raw.push_u64_le(v.to_u64()) }
+                            3
+                        }
+                    }
+                    bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move raw), align_exp })
+                    let children = make_validity_child(mut w, valid, mut bufs)
+                    SerNode { encoding: prim_enc, metadata: [], children: move children, buffer_indices: [0] }
+                }
+                if spec.kind == .TimestampMillis {
+                    let ext_enc = w.intern_array_spec("vortex.ext")
+                    SerNode { encoding: ext_enc, metadata: [], children: [move node], buffer_indices: [] }
+                } else {
+                    move node
+                }
+            }
+        }
+        (.Float64, .Float64 { values, valid }) => {
+            if !values.is_empty() && all_null(valid) {
+                let const_enc = w.intern_array_spec("vortex.constant")
+                bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 })
+                SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
+            } else {
+                let prim_enc = w.intern_array_spec("vortex.primitive")
+                let raw = std.bytes.Bytes.with_capacity(values.len() * 8)
+                for v in values { raw.push_u64_le(std.f64.to_bits(v)) }
+                bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move raw), align_exp: 3 })
+                let children = make_validity_child(mut w, valid, mut bufs)
+                SerNode { encoding: prim_enc, metadata: [], children: move children, buffer_indices: [0] }
+            }
+        }
+        (.Bool, .Bool { values, valid }) => {
+            if !values.is_empty() && all_null(valid) {
+                let const_enc = w.intern_array_spec("vortex.constant")
+                bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 })
+                SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
+            } else {
+                let bool_enc = w.intern_array_spec("vortex.bool")
+                bufs.push(SerBuf { bytes: pack_bool_bits(values), align_exp: 0 })
+                let children = make_validity_child(mut w, valid, mut bufs)
+                SerNode { encoding: bool_enc, metadata: [], children: move children, buffer_indices: [0] }
+            }
+        }
+        (.Utf8, .Str { values, valid }) => {
+            if !values.is_empty() && all_null(valid) {
+                let const_enc = w.intern_array_spec("vortex.constant")
+                bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 })
+                SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
+            } else {
+                // Check low-cardinality dictionary opportunity
+                let seen = Map.new<str, u16>()
+                let dict_vals: Vec<str> = []
+                let codes: Vec<u16> = []
+                let too_many = for i in 0..values.len() {
+                    if !valid.is_empty() && !valid[i] {
+                        codes.push(0)
+                    } else {
+                        let s = values[i]
+                        match seen.lookup(s) {
+                            .Some(c) => codes.push(c),
+                            .None => {
+                                if dict_vals.len() >= 256 {
+                                    break true
+                                }
+                                let c = dict_vals.len().to_u16()
+                                seen.insert(s.clone(), c)
+                                dict_vals.push(s.clone())
+                                codes.push(c)
+                            }
+                        }
+                    }
+                } else {
+                    false
+                }
+                if !too_many && dict_vals.len() == 1 && !has_any_null(valid) {
+                    let const_enc = w.intern_array_spec("vortex.constant")
+                    bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_str(dict_vals[0]), align_exp: 0 })
+                    SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
+                } else if !too_many && !dict_vals.is_empty() && dict_vals.len() * 3 < values.len() {
+                    let dict_enc = w.intern_array_spec("vortex.dict")
+                    let prim_enc = w.intern_array_spec("vortex.primitive")
+                    let use_u8 = dict_vals.len() <= 256
+                    let codes_raw = std.bytes.Bytes.new()
+                    let align_exp: u8 = if use_u8 {
+                        for c in codes { codes_raw.push_byte(c.to_u8()) }
+                        0
+                    } else {
+                        for c in codes { codes_raw.push_u16_le(c) }
+                        1
+                    }
+                    let c_bidx = bufs.len().to_u16()
+                    bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move codes_raw), align_exp })
+                    let code_children = make_validity_child(mut w, valid, mut bufs)
+                    let codes_node = SerNode {
+                        encoding: prim_enc,
+                        metadata: [],
+                        children: move code_children,
+                        buffer_indices: [c_bidx],
+                    }
+                    let vals_node = encode_varbinview_node(mut w, dict_vals, [], mut bufs)
+
+                    // DictMetadata: tag 1 = values_len, tag 2 = codes_ptype (0=U8, 1=U16), tag 3 = is_nullable_codes
+                    let dm = std.bytes.Bytes.new()
+                    blood_vortex.fb_write.proto_push_tag(mut dm, 1, 0)
+                    blood_vortex.fb_write.proto_push_varint(mut dm, dict_vals.len())
+                    if !use_u8 {
+                        blood_vortex.fb_write.proto_push_tag(mut dm, 2, 0)
+                        blood_vortex.fb_write.proto_push_varint(mut dm, 1)
+                    }
+                    if has_any_null(valid) {
+                        blood_vortex.fb_write.proto_push_tag(mut dm, 3, 0)
+                        blood_vortex.fb_write.proto_push_varint(mut dm, 1)
+                    }
+                    SerNode {
+                        encoding: dict_enc,
+                        metadata: std.bytes.Bytes.into_vec(move dm),
+                        children: [move codes_node, move vals_node],
+                        buffer_indices: [],
+                    }
+                } else {
+                    encode_varbinview_node(mut w, values, valid, mut bufs)
+                }
+            }
+        }
+        _ => {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "column data type does not match schema for ${spec.name}" }
+        }
+    }
+    pack_serialized_array(root, bufs)
+}
+
+priv fn kind_matches_data(kind: ColumnKind, col: blood_vortex.decode.ColumnData) -> bool {
+    match (kind, col) {
+        (.Int16 | .Int64 | .TimestampMillis, .Int64 { .. }) => true,
+        (.Float64, .Float64 { .. }) => true,
+        (.Bool, .Bool { .. }) => true,
+        (.Utf8, .Str { .. }) => true,
+        _ => false,
+    }
+}
+
+pub fn VortexWriter.write_chunk(
+    mut w: VortexWriter,
+    columns: Vec<blood_vortex.decode.ColumnData>,
+) fails { blood_vortex.fb.ParseError } {
+    if columns.len() != w.schema.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "chunk column count does not match schema" }
+    }
+    if columns.is_empty() { return }
+    let rows = columns[0].len()
+    // Validate all column types, lengths, and nullability before mutating writer state
+    for i in 0..columns.len() {
+        if !kind_matches_data(w.schema[i].kind, columns[i]) {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "column data type does not match schema for ${w.schema[i].name}" }
+        }
+        if columns[i].len() != rows {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "inconsistent row count in column ${w.schema[i].name}" }
+        }
+        let vm = columns[i].valid_mask()
+        if !vm.is_empty() && vm.len() != rows {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "validity mask length mismatch in column ${w.schema[i].name}" }
+        }
+        if !w.schema[i].nullable && has_any_null(vm) {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "null value in non-nullable column ${w.schema[i].name}" }
+        }
+    }
+    for i in 0..columns.len() {
+        let (seg_bytes, align_exp) = w.encode_column_chunk(w.schema[i], columns[i])?
+        let seg_id = w.write_segment(seg_bytes, align_exp)
+        w.col_chunks[i].push(ChunkSeg { segment_id: seg_id, rows })
+    }
+    w.total_rows = w.total_rows + rows
+}
+
+priv fn build_dtype_fb(schema: [ColumnSpec]) -> Vec<u8> {
+    let fb = blood_vortex.fb_write.FbBuilder.new()
+    let name_offs: Vec<u64> = []
+    let dt_offs: Vec<u64> = []
+    for col in schema {
+        name_offs.push(fb.create_string(col.name))
+        let dt_off = match col.kind {
+            .Int16 => {
+                fb.start_table()
+                fb.add_u8(0, 5, 0) // PType::I16 = 5
+                fb.add_bool_flag(1, col.nullable)
+                let inner = fb.end_table()
+                fb.start_table()
+                fb.add_u8(0, 3, 0) // Type::Primitive = 3
+                fb.add_offset(1, inner)
+                fb.end_table()
+            }
+            .Int64 => {
+                fb.start_table()
+                fb.add_u8(0, 7, 0) // PType::I64 = 7
+                fb.add_bool_flag(1, col.nullable)
+                let inner = fb.end_table()
+                fb.start_table()
+                fb.add_u8(0, 3, 0)
+                fb.add_offset(1, inner)
+                fb.end_table()
+            }
+            .TimestampMillis => {
+                // Storage DType: Primitive(I64, nullable)
+                fb.start_table()
+                fb.add_u8(0, 7, 0)
+                fb.add_bool_flag(1, col.nullable)
+                let prim_inner = fb.end_table()
+                fb.start_table()
+                fb.add_u8(0, 3, 0)
+                fb.add_offset(1, prim_inner)
+                let storage_dt = fb.end_table()
+
+                // Extension: id="vortex.timestamp", metadata=[2u8 (ms), 0, 0 (tz len=0)]
+                let id_off = fb.create_string("vortex.timestamp")
+                let meta_bytes: Vec<u8> = [2, 0, 0]
+                let meta_off = fb.create_bytes(meta_bytes)
+                fb.start_table()
+                fb.add_offset(0, id_off)
+                fb.add_offset(1, storage_dt)
+                fb.add_offset(2, meta_off)
+                let ext_inner = fb.end_table()
+
+                fb.start_table()
+                fb.add_u8(0, 9, 0) // Type::Extension = 9
+                fb.add_offset(1, ext_inner)
+                fb.end_table()
+            }
+            .Float64 => {
+                fb.start_table()
+                fb.add_u8(0, 10, 0) // PType::F64 = 10
+                fb.add_bool_flag(1, col.nullable)
+                let inner = fb.end_table()
+                fb.start_table()
+                fb.add_u8(0, 3, 0)
+                fb.add_offset(1, inner)
+                fb.end_table()
+            }
+            .Bool => {
+                fb.start_table()
+                fb.add_bool_flag(0, col.nullable)
+                let inner = fb.end_table()
+                fb.start_table()
+                fb.add_u8(0, 2, 0) // Type::Bool = 2
+                fb.add_offset(1, inner)
+                fb.end_table()
+            }
+            .Utf8 => {
+                fb.start_table()
+                fb.add_bool_flag(0, col.nullable)
+                let inner = fb.end_table()
+                fb.start_table()
+                fb.add_u8(0, 5, 0) // Type::Utf8 = 5
+                fb.add_offset(1, inner)
+                fb.end_table()
+            }
+        }
+        dt_offs.push(dt_off)
+    }
+
+    let names_vec = fb.create_offset_vec(name_offs)
+    let dtypes_vec = fb.create_offset_vec(dt_offs)
+    fb.start_table()
+    fb.add_offset(0, names_vec)
+    fb.add_offset(1, dtypes_vec)
+    let struct_inner = fb.end_table()
+
+    fb.start_table()
+    fb.add_u8(0, 7, 0) // Type::Struct_ = 7
+    fb.add_offset(1, struct_inner)
+    let root = fb.end_table()
+    fb.finish(root)
+}
+
+priv fn VortexWriter.build_layout_fb(mut w: VortexWriter) -> Vec<u8> {
+    let flat_id = w.intern_layout_spec("vortex.flat")
+    let chunked_id = w.intern_layout_spec("vortex.chunked")
+    let struct_id = w.intern_layout_spec("vortex.struct")
+
+    let fb = blood_vortex.fb_write.FbBuilder.new()
+    let col_layout_offs: Vec<u64> = []
+    for i in 0..w.col_chunks.len() {
+        let chunks = w.col_chunks[i]
+        if chunks.len() == 1 {
+            let segs = fb.create_u32_vec([chunks[0].segment_id])
+            fb.start_table()
+            fb.add_u16(0, flat_id, 0)
+            fb.add_u64(1, chunks[0].rows, 0)
+            fb.add_offset(4, segs)
+            col_layout_offs.push(fb.end_table())
+        } else {
+            let ch_offs: Vec<u64> = []
+            for ch in chunks {
+                let segs = fb.create_u32_vec([ch.segment_id])
+                fb.start_table()
+                fb.add_u16(0, flat_id, 0)
+                fb.add_u64(1, ch.rows, 0)
+                fb.add_offset(4, segs)
+                ch_offs.push(fb.end_table())
+            }
+            let ch_vec = fb.create_offset_vec(ch_offs)
+            fb.start_table()
+            fb.add_u16(0, chunked_id, 0)
+            fb.add_u64(1, w.total_rows, 0)
+            fb.add_offset(3, ch_vec)
+            col_layout_offs.push(fb.end_table())
+        }
+    }
+
+    let children_vec = fb.create_offset_vec(col_layout_offs)
+    fb.start_table()
+    fb.add_u16(0, struct_id, 0)
+    fb.add_u64(1, w.total_rows, 0)
+    fb.add_offset(3, children_vec)
+    let root = fb.end_table()
+    fb.finish(root)
+}
+
+priv fn build_footer_fb(
+    array_specs: [str],
+    layout_specs: [str],
+    segment_specs: [blood_vortex.format.SegmentSpec],
+) -> Vec<u8> {
+    let fb = blood_vortex.fb_write.FbBuilder.new()
+
+    let a_offs: Vec<u64> = []
+    for id in array_specs {
+        let s = fb.create_string(id)
+        fb.start_table()
+        fb.add_offset(0, s)
+        a_offs.push(fb.end_table())
+    }
+    let a_vec = fb.create_offset_vec(a_offs)
+
+    let l_offs: Vec<u64> = []
+    for id in layout_specs {
+        let s = fb.create_string(id)
+        fb.start_table()
+        fb.add_offset(0, s)
+        l_offs.push(fb.end_table())
+    }
+    let l_vec = fb.create_offset_vec(l_offs)
+
+    // SegmentSpec fixed 16-byte struct:
+    // offset: u64 @0, length: u32 @8, alignment_exponent: u8 @12, _compression: u8 @13, _encryption: u16 @14
+    fb.align(8, segment_specs.len() * 16)
+    let i = segment_specs.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        let sp = segment_specs[i]
+        fb.push_u16(0) // _encryption
+        fb.push_u8(0)  // _compression
+        fb.push_u8(sp.alignment_exponent)
+        fb.push_u32(sp.length)
+        fb.push_u64(sp.offset)
+    }
+    fb.push_u32(segment_specs.len().to_u32())
+    let s_vec = fb.offset()
+
+    fb.start_table()
+    fb.add_offset(0, a_vec)
+    fb.add_offset(1, l_vec)
+    fb.add_offset(2, s_vec)
+    let root = fb.end_table()
+    fb.finish(root)
+}
+
+priv fn write_ps_seg_table(
+    mut fb: blood_vortex.fb_write.FbBuilder,
+    sp: blood_vortex.format.SegmentSpec,
+) -> u64 {
+    fb.start_table()
+    fb.add_u64(0, sp.offset, 0)
+    fb.add_u32(1, sp.length, 0)
+    fb.add_u8(2, sp.alignment_exponent, 0)
+    fb.end_table()
+}
+
+/// Finishes the Vortex v1 file and returns the complete bytes.
+pub fn VortexWriter.finish(
+    move w: VortexWriter,
+    kv_meta: Vec<(str, str)>,
+) -> Vec<u8> {
+    let dtype_fb = build_dtype_fb(w.schema)
+    let layout_fb = w.build_layout_fb()
+    let footer_fb = build_footer_fb(w.array_specs, w.layout_specs, w.segment_specs)
+
+    let dtype_sp = w.write_postscript_segment(dtype_fb, 3)
+    let layout_sp = w.write_postscript_segment(layout_fb, 3)
+    let footer_sp = w.write_postscript_segment(footer_fb, 3)
+
+    // Write optional user-defined PostscriptMetadata segments (Radius cube contract KV headers)
+    let meta_segs: Vec<(str, blood_vortex.format.SegmentSpec)> = []
+    for pair in kv_meta {
+        let val_bytes = std.bytes.of_str(pair.1)
+        let sp = w.write_postscript_segment(val_bytes, 0)
+        meta_segs.push((pair.0.clone(), sp))
+    }
+
+    let fb = blood_vortex.fb_write.FbBuilder.new()
+    let dt_t = write_ps_seg_table(mut fb, dtype_sp)
+    let ly_t = write_ps_seg_table(mut fb, layout_sp)
+    let ft_t = write_ps_seg_table(mut fb, footer_sp)
+
+    let meta_vec_off: u64 = if !meta_segs.is_empty() {
+        let m_offs: Vec<u64> = []
+        for pair in meta_segs {
+            let k_off = fb.create_string(pair.0)
+            let s_off = write_ps_seg_table(mut fb, pair.1)
+            fb.start_table()
+            fb.add_offset(0, k_off)
+            fb.add_offset(1, s_off)
+            m_offs.push(fb.end_table())
+        }
+        fb.create_offset_vec(m_offs)
+    } else {
+        0
+    }
+
+    fb.start_table()
+    fb.add_offset(0, dt_t)
+    fb.add_offset(1, ly_t)
+    fb.add_offset(3, ft_t)
+    if meta_vec_off != 0 { fb.add_offset(4, meta_vec_off) }
+    let ps_root = fb.end_table()
+    let ps_bytes = fb.finish(ps_root)
+
+    w.out.push_bytes(ps_bytes)
+    // 8-byte EOF: version=1 (u16), postscript_len (u16), "VTXF"
+    w.out.push_u16_le(1)
+    w.out.push_u16_le(ps_bytes.len().to_u16())
+    w.out.push_str("VTXF")
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+test "write and roundtrip vortex file in Blood" {
+    let schema: Vec<ColumnSpec> = [
+        ColumnSpec { name: "schema_version", kind: .Int16, nullable: false },
+        ColumnSpec { name: "row_kind", kind: .Utf8, nullable: false },
+        ColumnSpec { name: "bucket_start", kind: .TimestampMillis, nullable: false },
+        ColumnSpec { name: "requests", kind: .Int64, nullable: true },
+        ColumnSpec { name: "via_openrouter", kind: .Bool, nullable: true },
+    ]
+    let w = VortexWriter.new(move schema)
+    w.write_chunk([
+        blood_vortex.decode.ColumnData.Int64 { values: [22, 22, 22, 22, 22, 22], valid: [] },
+        blood_vortex.decode.ColumnData.Str { values: ["request_hour", "request_hour", "request_hour", "request_hour", "session_hour", "session_hour"], valid: [] },
+        blood_vortex.decode.ColumnData.Int64 { values: [1700000000000, 1700003600000, 1700007200000, 1700010800000, 1700014400000, 1700018000000], valid: [] },
+        blood_vortex.decode.ColumnData.Int64 { values: [10, 0, 30, 40, 50, 60], valid: [true, false, true, true, true, true] },
+        blood_vortex.decode.ColumnData.Bool { values: [true, false, true, false, false, true], valid: [] },
+    ])?
+    let bytes = w.finish([("cubeSchemaVersion", "22"), ("organizationId", "org_test")])
+
+    // Round-trip through our own Blood reader!
+    let tbl = blood_vortex.decode.read_table(bytes)?
+    assert tbl.row_count == 6
+    assert tbl.columns.len() == 5
+    let blood_vortex.decode.ColumnData.Int64 { values: reqs, valid: req_v } = tbl.columns[3] else { assert false; return }
+    assert reqs[0] == 10
+    assert req_v[1] == false
+    assert reqs[5] == 60
+}

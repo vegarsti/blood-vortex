@@ -1,0 +1,407 @@
+namespace blood_vortex.fb
+
+pub enum ParseError {
+    Truncated { at: u64 }
+    Invalid { msg: str }
+    Unsupported { msg: str }
+}
+
+pub fn read_u8(buf: [u8], pos: u64) -> u8 fails { ParseError } {
+    if pos >= buf.len() {
+        fail ParseError.Truncated { at: pos }
+    }
+    buf[pos]
+}
+
+pub fn read_u16_le(buf: [u8], pos: u64) -> u16 fails { ParseError } {
+    if pos + 2 > buf.len() {
+        fail ParseError.Truncated { at: pos }
+    }
+    let b0 = buf[pos].to_u16()
+    let b1 = buf[pos + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+pub fn read_i16_le(buf: [u8], pos: u64) -> i16 fails { ParseError } {
+    let u = read_u16_le(buf, pos)?
+    u.to_i16()
+}
+
+pub fn read_u32_le(buf: [u8], pos: u64) -> u32 fails { ParseError } {
+    if pos + 4 > buf.len() {
+        fail ParseError.Truncated { at: pos }
+    }
+    let b0 = buf[pos].to_u32()
+    let b1 = buf[pos + 1].to_u32()
+    let b2 = buf[pos + 2].to_u32()
+    let b3 = buf[pos + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn read_i32_le(buf: [u8], pos: u64) -> i32 fails { ParseError } {
+    let u = read_u32_le(buf, pos)?
+    u.to_i32()
+}
+
+pub fn read_u64_le(buf: [u8], pos: u64) -> u64 fails { ParseError } {
+    if pos + 8 > buf.len() {
+        fail ParseError.Truncated { at: pos }
+    }
+    let lo = read_u32_le(buf, pos)?.to_u64()
+    let hi = read_u32_le(buf, pos + 4)?.to_u64()
+    lo | (hi << 32)
+}
+
+pub fn read_i64_le(buf: [u8], pos: u64) -> i64 fails { ParseError } {
+    let u = read_u64_le(buf, pos)?
+    u.to_i64()
+}
+
+pub fn read_f32_le(buf: [u8], pos: u64) -> f32 fails { ParseError } {
+    std.f32.from_bits(read_u32_le(buf, pos)?)
+}
+
+pub fn read_f64_le(buf: [u8], pos: u64) -> f64 fails { ParseError } {
+    std.f64.from_bits(read_u64_le(buf, pos)?)
+}
+
+// ============================================================================
+// Zero-copy FlatBuffers reader
+// ============================================================================
+
+@derive(Copy)
+pub struct Table {
+    pub pos: u64
+}
+
+pub fn root_table(buf: [u8]) -> Table fails { ParseError } {
+    let off = read_u32_le(buf, 0)?.to_u64()
+    if off + 4 > buf.len() {
+        fail ParseError.Invalid { msg: "flatbuffer root out of bounds" }
+    }
+    Table { pos: off }
+}
+
+/// Returns the absolute byte offset of field `field_idx` (0-based vtable slot),
+/// or Option.None if the field is absent/default.
+pub fn Table.field_pos(t: Table, buf: [u8], field_idx: u64) -> Option<u64> fails { ParseError } {
+    let vtable_rel = read_i32_le(buf, t.pos)?.to_i64()
+    let vtable_pos_i = t.pos.to_i64() - vtable_rel
+    if vtable_pos_i < 0 {
+        fail ParseError.Invalid { msg: "flatbuffer negative vtable offset" }
+    }
+    let vtable_pos = vtable_pos_i.to_u64()
+    let vtable_len = read_u16_le(buf, vtable_pos)?.to_u64()
+    let slot_off = 4 + field_idx * 2
+    if slot_off + 2 > vtable_len {
+        return .None
+    }
+    let field_rel = read_u16_le(buf, vtable_pos + slot_off)?.to_u64()
+    if field_rel == 0 {
+        return .None
+    }
+    let abs = t.pos + field_rel
+    if abs >= buf.len() {
+        fail ParseError.Truncated { at: abs }
+    }
+    .Some(abs)
+}
+
+pub fn Table.get_u8(t: Table, buf: [u8], field_idx: u64, default: u8) -> u8 fails { ParseError } {
+    match t.field_pos(buf, field_idx)? {
+        .Some(p) => read_u8(buf, p)?,
+        .None => default,
+    }
+}
+
+pub fn Table.get_bool(t: Table, buf: [u8], field_idx: u64, default: bool) -> bool fails { ParseError } {
+    match t.field_pos(buf, field_idx)? {
+        .Some(p) => read_u8(buf, p)? != 0,
+        .None => default,
+    }
+}
+
+pub fn Table.get_u16(t: Table, buf: [u8], field_idx: u64, default: u16) -> u16 fails { ParseError } {
+    match t.field_pos(buf, field_idx)? {
+        .Some(p) => read_u16_le(buf, p)?,
+        .None => default,
+    }
+}
+
+pub fn Table.get_u32(t: Table, buf: [u8], field_idx: u64, default: u32) -> u32 fails { ParseError } {
+    match t.field_pos(buf, field_idx)? {
+        .Some(p) => read_u32_le(buf, p)?,
+        .None => default,
+    }
+}
+
+pub fn Table.get_u64(t: Table, buf: [u8], field_idx: u64, default: u64) -> u64 fails { ParseError } {
+    match t.field_pos(buf, field_idx)? {
+        .Some(p) => read_u64_le(buf, p)?,
+        .None => default,
+    }
+}
+
+pub fn Table.get_table(t: Table, buf: [u8], field_idx: u64) -> Option<Table> fails { ParseError } {
+    match t.field_pos(buf, field_idx)? {
+        .Some(p) => {
+            let rel = read_u32_le(buf, p)?.to_u64()
+            let target = p + rel
+            if target + 4 > buf.len() {
+                fail ParseError.Truncated { at: target }
+            }
+            .Some(Table { pos: target })
+        }
+        .None => .None,
+    }
+}
+
+pub fn read_string_at(buf: [u8], ptr_pos: u64) -> str fails { ParseError } {
+    let rel = read_u32_le(buf, ptr_pos)?.to_u64()
+    let str_pos = ptr_pos + rel
+    let len = read_u32_le(buf, str_pos)?.to_u64()
+    let start = str_pos + 4
+    if start + len > buf.len() {
+        fail ParseError.Truncated { at: start }
+    }
+    try {
+        std.text.from_utf8_slice(buf[start..start + len])?
+    } catch {
+        std.Malformed { .. } => fail ParseError.Invalid { msg: "invalid utf-8 string in flatbuffer" }
+    }
+}
+
+pub fn Table.get_string(t: Table, buf: [u8], field_idx: u64) -> Option<str> fails { ParseError } {
+    match t.field_pos(buf, field_idx)? {
+        .Some(p) => .Some(read_string_at(buf, p)?),
+        .None => .None,
+    }
+}
+
+/// Vector header: (data_start_offset, element_count)
+@derive(Copy)
+pub struct VecRef {
+    pub data_pos: u64
+    pub len: u64
+}
+
+pub fn Table.get_vec(t: Table, buf: [u8], field_idx: u64) -> Option<VecRef> fails { ParseError } {
+    match t.field_pos(buf, field_idx)? {
+        .Some(p) => {
+            let rel = read_u32_le(buf, p)?.to_u64()
+            let vec_pos = p + rel
+            let len = read_u32_le(buf, vec_pos)?.to_u64()
+            let data_pos = vec_pos + 4
+            if data_pos > buf.len() {
+                fail ParseError.Truncated { at: data_pos }
+            }
+            .Some(VecRef { data_pos, len })
+        }
+        .None => .None,
+    }
+}
+
+pub fn Table.get_bytes(t: Table, buf: [u8], field_idx: u64) -> Vec<u8> fails { ParseError } {
+    match t.get_vec(buf, field_idx)? {
+        .Some(v) => {
+            if v.data_pos + v.len > buf.len() {
+                fail ParseError.Truncated { at: v.data_pos }
+            }
+            let out = Vec.with_capacity<u8>(v.len)
+            for i in 0..v.len {
+                out.push(buf[v.data_pos + i])
+            }
+            move out
+        }
+        .None => [],
+    }
+}
+
+pub fn VecRef.table_at(v: VecRef, buf: [u8], idx: u64) -> Table fails { ParseError } {
+    let elem_ptr = v.data_pos + idx * 4
+    let rel = read_u32_le(buf, elem_ptr)?.to_u64()
+    let target = elem_ptr + rel
+    if target + 4 > buf.len() {
+        fail ParseError.Truncated { at: target }
+    }
+    Table { pos: target }
+}
+
+pub fn VecRef.string_at(v: VecRef, buf: [u8], idx: u64) -> str fails { ParseError } {
+    let elem_ptr = v.data_pos + idx * 4
+    read_string_at(buf, elem_ptr)?
+}
+
+pub fn VecRef.u16_at(v: VecRef, buf: [u8], idx: u64) -> u16 fails { ParseError } {
+    read_u16_le(buf, v.data_pos + idx * 2)?
+}
+
+pub fn VecRef.u32_at(v: VecRef, buf: [u8], idx: u64) -> u32 fails { ParseError } {
+    read_u32_le(buf, v.data_pos + idx * 4)?
+}
+
+// ============================================================================
+// Minimal Protobuf wire reader (for Vortex array metadata & ScalarValue)
+// ============================================================================
+
+@derive(Copy)
+pub struct ProtoCursor {
+    pub pos: u64
+}
+
+pub fn ProtoCursor.new() -> ProtoCursor {
+    ProtoCursor { pos: 0 }
+}
+
+pub fn ProtoCursor.read_varint(mut c: ProtoCursor, buf: [u8]) -> u64 fails { ParseError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if c.pos >= buf.len() {
+            fail ParseError.Truncated { at: c.pos }
+        }
+        let b = buf[c.pos]
+        c.pos = c.pos + 1
+        result = result | ((b & 0x7F).to_u64() << shift)
+        if (b & 0x80) == 0 {
+            break result
+        }
+        shift = shift + 7
+        if shift >= 64 {
+            fail ParseError.Invalid { msg: "protobuf varint overflow" }
+        }
+    }
+}
+
+pub fn zigzag_decode_i64(n: u64) -> i64 {
+    let half = (n >> 1).to_i64()
+    if (n & 1) != 0 {
+        -half - 1
+    } else {
+        half
+    }
+}
+
+/// Returns Option.Some((field_number, wire_type)) or Option.None at EOF.
+pub fn ProtoCursor.next_tag(mut c: ProtoCursor, buf: [u8]) -> Option<(u64, u64)> fails { ParseError } {
+    if c.pos >= buf.len() {
+        return .None
+    }
+    let tag = c.read_varint(buf)?
+    .Some((tag >> 3, tag & 7))
+}
+
+pub fn ProtoCursor.read_bytes_slice_range(mut c: ProtoCursor, buf: [u8]) -> (u64, u64) fails { ParseError } {
+    let len = c.read_varint(buf)?
+    let start = c.pos
+    if start + len > buf.len() {
+        fail ParseError.Truncated { at: start }
+    }
+    c.pos = start + len
+    (start, start + len)
+}
+
+pub fn ProtoCursor.skip_field(mut c: ProtoCursor, buf: [u8], wire_type: u64) fails { ParseError } {
+    match wire_type {
+        0 => {
+            let _ = c.read_varint(buf)?
+        }
+        1 => {
+            if c.pos + 8 > buf.len() { fail ParseError.Truncated { at: c.pos } }
+            c.pos = c.pos + 8
+        }
+        2 => {
+            let _ = c.read_bytes_slice_range(buf)?
+        }
+        5 => {
+            if c.pos + 4 > buf.len() { fail ParseError.Truncated { at: c.pos } }
+            c.pos = c.pos + 4
+        }
+        _ => fail ParseError.Invalid { msg: "unknown protobuf wire type" }
+    }
+}
+
+pub enum ScalarVal {
+    Null
+    Bool(bool)
+    I64(i64)
+    U64(u64)
+    F32(f32)
+    F64(f64)
+    Str(str)
+    Bytes(Vec<u8>)
+}
+
+/// Decodes a `vortex.scalar.ScalarValue` protobuf message.
+pub fn decode_scalar_value(buf: [u8]) -> ScalarVal fails { ParseError } {
+    let c = ProtoCursor.new()
+    let val = ScalarVal.Null
+    loop {
+        match c.next_tag(buf)? {
+            .None => break move val,
+            .Some((field, wire)) => {
+                match field {
+                    1 => {
+                        let _ = c.read_varint(buf)?
+                        val = ScalarVal.Null
+                    }
+                    2 => {
+                        let v = c.read_varint(buf)?
+                        val = ScalarVal.Bool(v != 0)
+                    }
+                    3 => {
+                        let v = c.read_varint(buf)?
+                        val = ScalarVal.I64(zigzag_decode_i64(v))
+                    }
+                    4 => {
+                        let v = c.read_varint(buf)?
+                        val = ScalarVal.U64(v)
+                    }
+                    5 => {
+                        let f = read_f32_le(buf, c.pos)?
+                        c.pos = c.pos + 4
+                        val = ScalarVal.F32(f)
+                    }
+                    6 => {
+                        let f = read_f64_le(buf, c.pos)?
+                        c.pos = c.pos + 8
+                        val = ScalarVal.F64(f)
+                    }
+                    7 => {
+                        let (s, e) = c.read_bytes_slice_range(buf)?
+                        let text = try {
+                            std.text.from_utf8_slice(buf[s..e])?
+                        } catch {
+                            std.Malformed { .. } => fail ParseError.Invalid { msg: "invalid utf-8 scalar" }
+                        }
+                        val = ScalarVal.Str(move text)
+                    }
+                    8 => {
+                        let (s, e) = c.read_bytes_slice_range(buf)?
+                        let out = Vec.with_capacity<u8>(e - s)
+                        for i in s..e {
+                            out.push(buf[i])
+                        }
+                        val = ScalarVal.Bytes(move out)
+                    }
+                    _ => c.skip_field(buf, wire)?
+                }
+            }
+        }
+    }
+}
+
+test "zigzag decode" {
+    assert zigzag_decode_i64(0) == 0
+    assert zigzag_decode_i64(1) == -1
+    assert zigzag_decode_i64(2) == 1
+    assert zigzag_decode_i64(3) == -2
+    assert zigzag_decode_i64(84) == 42
+}
+
+test "scalar value proto decode" {
+    // field 3 (sint64) = tag (3<<3)|0 = 0x18, value 84 (0x54) => 42
+    let bytes: Vec<u8> = [0x18, 0x54]
+    let sv = decode_scalar_value(bytes)?
+    assert sv is ScalarVal.I64(42)
+}
