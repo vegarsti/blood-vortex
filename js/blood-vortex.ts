@@ -12,6 +12,7 @@ export type BloodVortexExports = {
   blood_free: (ptr: number, len: number) => void;
   vb_version: () => number;
   vb_inspect: (inPtr: number, inLen: number, outPtr: number, outCap: number) => number;
+  vb_read_json: (inPtr: number, inLen: number, outPtr: number, outCap: number) => number;
   vb_inspect_tail: (
     tailPtr: number,
     tailLen: number,
@@ -26,6 +27,27 @@ export type BloodVortexExports = {
     colIdx: number,
     rowStart: bigint,
     rowEnd: bigint,
+    outPtr: number,
+    outCap: number,
+  ) => number;
+  vb_plan_col_zones: (
+    tailPtr: number,
+    tailLen: number,
+    fileLen: bigint,
+    colIdx: number,
+    outPtr: number,
+    outCap: number,
+  ) => number;
+  vb_decode_zone_map: (
+    tailPtr: number,
+    tailLen: number,
+    fileLen: bigint,
+    colIdx: number,
+    zoneMapIdx: number,
+    segPtr: number,
+    segLen: number,
+    zoneOffset: bigint,
+    zoneRows: bigint,
     outPtr: number,
     outCap: number,
   ) => number;
@@ -144,6 +166,82 @@ export type VortexDictStrChunk = {
   dict: (string | null)[];
 };
 
+export type VortexRowRange = {
+  start: number;
+  end: number;
+};
+
+export type VortexZoneStatSpec =
+  | { kind: "min"; skipNans: boolean }
+  | { kind: "max"; skipNans: boolean }
+  | { kind: "bounded_min"; maxBytes: number }
+  | { kind: "bounded_max"; maxBytes: number }
+  | { kind: "null_count" }
+  | { kind: "nan_count" }
+  | { kind: "min_is_truncated" }
+  | { kind: "max_is_truncated" }
+  | { kind: "is_constant" }
+  | { kind: "is_sorted" }
+  | { kind: "is_strict_sorted" }
+  | { kind: "other"; id: string };
+
+export type VortexZoneChunkPlan = {
+  offset: number;
+  len: number;
+  zoneOffset: number;
+  zoneRows: number;
+};
+
+export type VortexZoneMapPlan = {
+  zoneMapIndex: number;
+  encoding: string;
+  zoneLen: number;
+  rowCount: number;
+  zoneCount: number;
+  logicalStats: boolean;
+  stats: VortexZoneStatSpec[];
+  chunks: VortexZoneChunkPlan[];
+};
+
+export type VortexZoneValue = bigint | number | boolean | string;
+
+export type VortexZoneValueType = "i64" | "u64" | "f64" | "bool" | "str" | "unknown";
+
+export type VortexZoneEntry = {
+  zone: number;
+  rowStart: number;
+  rowEnd: number;
+  min: VortexZoneValue | null;
+  minExact: boolean;
+  max: VortexZoneValue | null;
+  maxExact: boolean;
+  maxUnknown: boolean;
+  nullCount: number | null;
+  nanCount: number | null;
+  isConstant: boolean | null;
+};
+
+export type VortexZoneTable = {
+  colIndex: number;
+  colName: string;
+  dtype: string;
+  valueType: VortexZoneValueType;
+  isFloat: boolean;
+  zoneLen: number;
+  rowCount: number;
+  entries: VortexZoneEntry[];
+};
+
+export type VortexZonePredicate =
+  | {
+      op: "eq" | "neq" | "lt" | "lte" | "gt" | "gte";
+      column: string;
+      value: VortexZoneValue;
+    }
+  | { op: "in"; column: string; values: readonly VortexZoneValue[] }
+  | { op: "isNull" | "isNotNull"; column: string }
+  | { op: "and" | "or"; predicates: readonly VortexZonePredicate[] };
+
 export type RangeReader = {
   readonly byteLength: number;
   readRange(offset: number, length: number): Promise<Uint8Array>;
@@ -179,6 +277,23 @@ export class CoalescingRangeReader implements RangeReader {
     this.#inner = inner;
     this.byteLength = inner.byteLength;
     this.#maxCachedBytes = maxCachedBytes;
+  }
+
+  /**
+   * Seeds an already-fetched byte span (such as the initial suffix `tail` from
+   * `openHttpVortexRangeReader`) into the cache so subsequent reads inside that
+   * span require zero additional HTTP Range requests.
+   */
+  seedSpan(offset: number, data: Uint8Array): void {
+    if (data.byteLength === 0) return;
+    assertSafeRange(offset, data.byteLength, this.byteLength);
+    if (this.#findCached(offset, data.byteLength) !== null) return;
+    this.#spans.push({ start: offset, end: offset + data.byteLength, data });
+    this.#cachedBytes += data.byteLength;
+    while (this.#cachedBytes > this.#maxCachedBytes && this.#spans.length > 1) {
+      const evicted = this.#spans.shift();
+      if (evicted) this.#cachedBytes -= evicted.data.byteLength;
+    }
   }
 
   #findCached(offset: number, length: number): Uint8Array | null {
@@ -289,6 +404,472 @@ function assertSafeRange(offset: number, length: number, byteLength: number): vo
   }
 }
 
+function assertValidRowRange(rowStart: number, rowEnd: number): void {
+  if (
+    !Number.isSafeInteger(rowStart) ||
+    !Number.isSafeInteger(rowEnd) ||
+    rowStart < 0 ||
+    rowStart > rowEnd
+  ) {
+    throw new RangeError(`Invalid row range [${rowStart}, ${rowEnd})`);
+  }
+}
+
+function assertValidTail(tail: Uint8Array, fileLength: number): void {
+  if (!Number.isSafeInteger(fileLength) || fileLength < 0 || tail.length > fileLength) {
+    throw new RangeError(`Invalid tail length ${tail.length} for file length ${fileLength}`);
+  }
+}
+
+function sliceFromTail(
+  tail: Uint8Array,
+  fileLength: number,
+  offset: number,
+  length: number,
+): Uint8Array | null {
+  const tailStart = fileLength - tail.length;
+  if (offset >= tailStart && offset + length <= fileLength) {
+    const rel = offset - tailStart;
+    return tail.subarray(rel, rel + length);
+  }
+  return null;
+}
+
+type RawZoneEntry = {
+  zone: number;
+  rowStart: number;
+  rowEnd: number;
+  min: number | boolean | string | null;
+  minExact: boolean;
+  max: number | boolean | string | null;
+  maxExact: boolean;
+  maxUnknown: boolean;
+  nullCount: number | null;
+  nanCount: number | null;
+  isConstant: boolean | null;
+};
+
+type RawZoneTable = {
+  colIndex: number;
+  colName: string;
+  dtype: string;
+  valueType: VortexZoneValueType;
+  isFloat: boolean;
+  zoneLen: number;
+  rowCount: number;
+  entries: RawZoneEntry[];
+};
+
+function parseRawZoneValue(
+  raw: number | boolean | string | null,
+  valueType: VortexZoneValueType,
+): VortexZoneValue | null {
+  if (raw === null) return null;
+  if (valueType === "i64" || valueType === "u64") {
+    if (typeof raw === "string") return BigInt(raw);
+    if (typeof raw === "number") return BigInt(raw);
+    throw new Error(`Unexpected ${valueType} zone value: ${String(raw)}`);
+  }
+  if (valueType === "f64") {
+    if (typeof raw === "number") return raw;
+    if (raw === "NaN") return Number.NaN;
+    if (raw === "Infinity") return Number.POSITIVE_INFINITY;
+    if (raw === "-Infinity") return Number.NEGATIVE_INFINITY;
+    if (typeof raw === "string") return Number(raw);
+    throw new Error(`Unexpected f64 zone value: ${String(raw)}`);
+  }
+  if (valueType === "bool") {
+    if (typeof raw === "boolean") return raw;
+    throw new Error(`Unexpected bool zone value: ${String(raw)}`);
+  }
+  if (valueType === "str") {
+    if (typeof raw === "string") return raw;
+    throw new Error(`Unexpected str zone value: ${String(raw)}`);
+  }
+  return raw;
+}
+
+function parseRawZoneTable(raw: RawZoneTable): VortexZoneTable {
+  const vt = raw.valueType;
+  return {
+    colIndex: raw.colIndex,
+    colName: raw.colName,
+    dtype: raw.dtype,
+    valueType: vt,
+    isFloat: raw.isFloat,
+    zoneLen: raw.zoneLen,
+    rowCount: raw.rowCount,
+    entries: raw.entries.map((e) => ({
+      zone: e.zone,
+      rowStart: e.rowStart,
+      rowEnd: e.rowEnd,
+      min: parseRawZoneValue(e.min, vt),
+      minExact: e.minExact,
+      max: parseRawZoneValue(e.max, vt),
+      maxExact: e.maxExact,
+      maxUnknown: e.maxUnknown,
+      nullCount: e.nullCount,
+      nanCount: e.nanCount,
+      isConstant: e.isConstant,
+    })),
+  };
+}
+
+/**
+ * Normalizes half-open row intervals `[start, end)` into sorted, strictly disjoint,
+ * coalesced ranges, dropping empty (`start >= end`) intervals.
+ */
+export function normalizeRowRanges(ranges: readonly VortexRowRange[]): VortexRowRange[] {
+  const filtered: VortexRowRange[] = [];
+  for (const r of ranges) {
+    if (
+      !Number.isSafeInteger(r.start) ||
+      !Number.isSafeInteger(r.end) ||
+      r.start < 0 ||
+      r.end < 0
+    ) {
+      throw new RangeError(`Invalid row range [${r.start}, ${r.end})`);
+    }
+    if (r.start < r.end) {
+      filtered.push({ start: r.start, end: r.end });
+    }
+  }
+  if (filtered.length === 0) return [];
+  filtered.sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const out: VortexRowRange[] = [];
+  let cur = filtered[0];
+  for (let i = 1; i < filtered.length; i++) {
+    const nxt = filtered[i];
+    if (nxt.start <= cur.end) {
+      if (nxt.end > cur.end) {
+        cur = { start: cur.start, end: nxt.end };
+      }
+    } else {
+      out.push(cur);
+      cur = nxt;
+    }
+  }
+  out.push(cur);
+  return out;
+}
+
+/** Computes the normalized intersection of two sets of row ranges. */
+export function intersectRowRanges(
+  a: readonly VortexRowRange[],
+  b: readonly VortexRowRange[],
+): VortexRowRange[] {
+  const na = normalizeRowRanges(a);
+  const nb = normalizeRowRanges(b);
+  const out: VortexRowRange[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < na.length && j < nb.length) {
+    const ra = na[i];
+    const rb = nb[j];
+    const lo = ra.start > rb.start ? ra.start : rb.start;
+    const hi = ra.end < rb.end ? ra.end : rb.end;
+    if (lo < hi) {
+      out.push({ start: lo, end: hi });
+    }
+    if (ra.end < rb.end) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  return out;
+}
+
+/** Computes the normalized union of two sets of row ranges. */
+export function unionRowRanges(
+  a: readonly VortexRowRange[],
+  b: readonly VortexRowRange[],
+): VortexRowRange[] {
+  if (a.length === 0) return normalizeRowRanges(b);
+  if (b.length === 0) return normalizeRowRanges(a);
+  const combined: VortexRowRange[] = [];
+  for (const r of a) combined.push(r);
+  for (const r of b) combined.push(r);
+  return normalizeRowRanges(combined);
+}
+
+/**
+ * Compares two strings in UTF-8 unsigned byte lexicographic order (identical to
+ * Unicode code-point order), matching Vortex/Arrow/Parquet ordering.
+ *
+ * Unlike JS UTF-16 `<`/`>`, supplementary characters (`U+10000..U+10FFFF`) sort
+ * AFTER `U+E000..U+FFFF`.
+ */
+export function compareUtf8(a: string, b: string): number {
+  if (a === b) return 0;
+  let i = 0;
+  let j = 0;
+  const al = a.length;
+  const bl = b.length;
+  while (i < al && j < bl) {
+    const ca = a.codePointAt(i);
+    const cb = b.codePointAt(j);
+    if (ca === undefined || cb === undefined) break;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  if (i < al) return 1;
+  if (j < bl) return -1;
+  return 0;
+}
+
+function isNanZoneValue(v: VortexZoneValue): boolean {
+  return typeof v === "number" && Number.isNaN(v);
+}
+
+function compareBigIntToNumber(bi: bigint, num: number): number | null {
+  if (Number.isNaN(num)) return null;
+  if (num === Number.POSITIVE_INFINITY) return -1;
+  if (num === Number.NEGATIVE_INFINITY) return 1;
+  if (Number.isInteger(num)) {
+    const nb = BigInt(num);
+    return bi < nb ? -1 : bi > nb ? 1 : 0;
+  }
+  const fl = BigInt(Math.floor(num));
+  return bi <= fl ? -1 : 1;
+}
+
+function cmpZoneValue(a: VortexZoneValue, b: VortexZoneValue): number | null {
+  if (typeof a === "bigint") {
+    if (typeof b === "bigint") return a < b ? -1 : a > b ? 1 : 0;
+    if (typeof b === "number") return compareBigIntToNumber(a, b);
+    return null;
+  }
+  if (typeof a === "number") {
+    if (typeof b === "number") {
+      if (Number.isNaN(a) || Number.isNaN(b)) return null;
+      return a < b ? -1 : a > b ? 1 : 0;
+    }
+    if (typeof b === "bigint") {
+      const c = compareBigIntToNumber(b, a);
+      return c === null ? null : c === 0 ? 0 : -c;
+    }
+    return null;
+  }
+  if (typeof a === "boolean" && typeof b === "boolean") {
+    return a === b ? 0 : a ? 1 : -1;
+  }
+  if (typeof a === "string" && typeof b === "string") {
+    return compareUtf8(a, b);
+  }
+  return null;
+}
+
+function zoneCanMatchEq(entry: VortexZoneEntry, isFloat: boolean, val: VortexZoneValue): boolean {
+  if (isNanZoneValue(val)) return true;
+  const zrows = entry.rowEnd > entry.rowStart ? entry.rowEnd - entry.rowStart : 0;
+  if (zrows === 0) return false;
+  if (entry.nullCount !== null && entry.nullCount >= zrows) return false;
+  if (isFloat && entry.nanCount !== null && entry.nanCount >= zrows) return false;
+  if (entry.min !== null) {
+    const c = cmpZoneValue(val, entry.min);
+    if (c !== null && c < 0) return false;
+  }
+  if (!entry.maxUnknown && entry.max !== null) {
+    const c = cmpZoneValue(val, entry.max);
+    if (c !== null && c > 0) return false;
+  }
+  return true;
+}
+
+function zoneCanMatchLeaf(
+  entry: VortexZoneEntry,
+  isFloat: boolean,
+  predicate: Exclude<VortexZonePredicate, { op: "and" | "or" }>,
+): boolean {
+  const zrows = entry.rowEnd > entry.rowStart ? entry.rowEnd - entry.rowStart : 0;
+  if (zrows === 0) return false;
+  const allNull = entry.nullCount !== null && entry.nullCount >= zrows;
+  const noNulls = entry.nullCount === 0;
+  const allNans = isFloat && entry.nanCount !== null && entry.nanCount >= zrows;
+  const noNans = !isFloat || entry.nanCount === 0;
+
+  switch (predicate.op) {
+    case "isNull":
+      return !noNulls;
+    case "isNotNull":
+      return !allNull;
+    case "eq":
+      return zoneCanMatchEq(entry, isFloat, predicate.value);
+    case "neq": {
+      if (isNanZoneValue(predicate.value)) return true;
+      if (
+        noNulls &&
+        noNans &&
+        entry.minExact &&
+        entry.maxExact &&
+        !entry.maxUnknown &&
+        entry.min !== null &&
+        entry.max !== null
+      ) {
+        if (
+          cmpZoneValue(entry.min, predicate.value) === 0 &&
+          cmpZoneValue(entry.max, predicate.value) === 0
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case "lt": {
+      if (isNanZoneValue(predicate.value)) return true;
+      if (allNull || allNans) return false;
+      if (entry.min !== null) {
+        const c = cmpZoneValue(entry.min, predicate.value);
+        if (c !== null && c >= 0) return false;
+      }
+      return true;
+    }
+    case "lte": {
+      if (isNanZoneValue(predicate.value)) return true;
+      if (allNull || allNans) return false;
+      if (entry.min !== null) {
+        const c = cmpZoneValue(entry.min, predicate.value);
+        if (c !== null && c > 0) return false;
+      }
+      return true;
+    }
+    case "gt": {
+      if (isNanZoneValue(predicate.value)) return true;
+      if (allNull || allNans) return false;
+      if (!entry.maxUnknown && entry.max !== null) {
+        const c = cmpZoneValue(entry.max, predicate.value);
+        if (c !== null && c <= 0) return false;
+      }
+      return true;
+    }
+    case "gte": {
+      if (isNanZoneValue(predicate.value)) return true;
+      if (allNull || allNans) return false;
+      if (!entry.maxUnknown && entry.max !== null) {
+        const c = cmpZoneValue(entry.max, predicate.value);
+        if (c !== null && c < 0) return false;
+      }
+      return true;
+    }
+    case "in": {
+      if (predicate.values.length === 0 || allNull || allNans) return false;
+      for (const v of predicate.values) {
+        if (zoneCanMatchEq(entry, isFloat, v)) return true;
+      }
+      return false;
+    }
+  }
+}
+
+/**
+ * Soundly prunes a single `VortexZoneTable` against `predicate`, returning sorted,
+ * coalesced surviving row ranges. A zone is eliminated only when `predicate` is
+ * provably false for every row in that zone.
+ */
+export function pruneZoneTable(
+  table: VortexZoneTable,
+  predicate: VortexZonePredicate,
+): VortexRowRange[] {
+  const allEntriesRanges = (): VortexRowRange[] => {
+    const raw: VortexRowRange[] = [];
+    for (const e of table.entries) {
+      raw.push({ start: e.rowStart, end: e.rowEnd });
+    }
+    return normalizeRowRanges(raw);
+  };
+
+  if ("predicates" in predicate) {
+    if (predicate.op === "and") {
+      let acc = allEntriesRanges();
+      for (const child of predicate.predicates) {
+        const sub = pruneZoneTable(table, child);
+        acc = intersectRowRanges(acc, sub);
+        if (acc.length === 0) return [];
+      }
+      return acc;
+    }
+    if (predicate.predicates.length === 0) return [];
+    let acc: VortexRowRange[] = [];
+    for (const child of predicate.predicates) {
+      const sub = pruneZoneTable(table, child);
+      acc = unionRowRanges(acc, sub);
+    }
+    return acc;
+  }
+  if (predicate.column !== table.colName) {
+    return allEntriesRanges();
+  }
+  const raw: VortexRowRange[] = [];
+  for (const e of table.entries) {
+    if (zoneCanMatchLeaf(e, table.isFloat, predicate)) {
+      raw.push({ start: e.rowStart, end: e.rowEnd });
+    }
+  }
+  return normalizeRowRanges(raw);
+}
+
+/** Collects all unique column names referenced by `predicate` in encounter order. */
+export function collectPredicateColumns(predicate: VortexZonePredicate): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const visit = (p: VortexZonePredicate): void => {
+    if ("predicates" in p) {
+      for (const child of p.predicates) {
+        visit(child);
+      }
+    } else if (!seen.has(p.column)) {
+      seen.add(p.column);
+      out.push(p.column);
+    }
+  };
+  visit(predicate);
+  return out;
+}
+
+function collectPlanByteRanges(
+  plan: readonly VortexChunkPlanItem[],
+  rowStart: number,
+  rowEnd: number,
+  byteLength: number,
+  seen: Set<string>,
+  out: { offset: number; length: number }[],
+): void {
+  const push = (offset: number, length: number): void => {
+    assertSafeRange(offset, length, byteLength);
+    const key = `${offset}:${length}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({ offset, length });
+    }
+  };
+  for (const item of plan) {
+    if (item.kind === "flat") {
+      const sliceStart = Math.max(0, rowStart - item.rowOffset);
+      const sliceEnd = Math.min(item.rows, rowEnd - item.rowOffset);
+      if (sliceEnd <= sliceStart) continue;
+      push(item.offset, item.len);
+    } else if (item.kind === "dict") {
+      let hasOverlap = false;
+      for (const cItem of item.codes) {
+        const sliceStart = Math.max(0, rowStart - cItem.rowOffset);
+        const sliceEnd = Math.min(cItem.rows, rowEnd - cItem.rowOffset);
+        if (sliceEnd > sliceStart) {
+          hasOverlap = true;
+          push(cItem.offset, cItem.len);
+        }
+      }
+      if (hasOverlap) {
+        for (const vItem of item.values) {
+          push(vItem.offset, vItem.len);
+        }
+      }
+    }
+  }
+}
+
 export class BloodVortexRuntime {
   readonly exports: BloodVortexExports;
   private readonly decoder = new TextDecoder("utf-8");
@@ -390,6 +971,41 @@ export class BloodVortexRuntime {
     return out;
   }
 
+  private planColumnChunksWithTailPtr(
+    tailPtr: number,
+    tailLen: number,
+    fileLength: number,
+    colIdx: number,
+    rowStart: number,
+    rowEnd: number,
+  ): VortexChunkPlanItem[] {
+    assertValidRowRange(rowStart, rowEnd);
+    if (rowStart === rowEnd) return [];
+
+    let cap = INITIAL_PLAN_CAP;
+    for (let attempt = 0; attempt < MAX_GROWTH_ATTEMPTS; attempt++) {
+      const res = this.withAlloc(cap, 16, (planPtr) => {
+        const n = this.exports.vb_plan_col_chunks(
+          tailPtr,
+          tailLen,
+          BigInt(fileLength),
+          colIdx,
+          BigInt(rowStart),
+          BigInt(rowEnd),
+          planPtr,
+          cap,
+        );
+        if (n === ERR_BUFFER_TOO_SMALL) return null;
+        if (n < 0) throw new Error(`vb_plan_col_chunks failed (${n})`);
+        const json = this.decoder.decode(new Uint8Array(this.exports.memory.buffer, planPtr, n));
+        return JSON.parse(json) as VortexChunkPlanItem[];
+      });
+      if (res !== null) return res;
+      cap *= 4;
+    }
+    throw new Error("vb_plan_col_chunks exceeded maximum buffer capacity");
+  }
+
   planColumnChunks(
     tail: Uint8Array,
     fileLength: number,
@@ -397,41 +1013,284 @@ export class BloodVortexRuntime {
     rowStart: number,
     rowEnd: number,
   ): VortexChunkPlanItem[] {
-    if (
-      !Number.isSafeInteger(rowStart) ||
-      !Number.isSafeInteger(rowEnd) ||
-      rowStart < 0 ||
-      rowStart > rowEnd
-    ) {
-      throw new RangeError(`Invalid row range [${rowStart}, ${rowEnd})`);
-    }
+    assertValidRowRange(rowStart, rowEnd);
     if (rowStart === rowEnd) return [];
 
     return this.withAlloc(tail.length, 16, (tailPtr) => {
       new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+      return this.planColumnChunksWithTailPtr(
+        tailPtr,
+        tail.length,
+        fileLength,
+        colIdx,
+        rowStart,
+        rowEnd,
+      );
+    });
+  }
+
+  private planColumnZonesWithTailPtr(
+    tailPtr: number,
+    tailLen: number,
+    fileLength: number,
+    colIdx: number,
+  ): VortexZoneMapPlan[] {
+    let cap = INITIAL_PLAN_CAP;
+    for (let attempt = 0; attempt < MAX_GROWTH_ATTEMPTS; attempt++) {
+      const res = this.withAlloc(cap, 16, (planPtr) => {
+        const n = this.exports.vb_plan_col_zones(
+          tailPtr,
+          tailLen,
+          BigInt(fileLength),
+          colIdx,
+          planPtr,
+          cap,
+        );
+        if (n === ERR_BUFFER_TOO_SMALL) return null;
+        if (n < 0) throw new Error(`vb_plan_col_zones failed (${n})`);
+        const json = this.decoder.decode(new Uint8Array(this.exports.memory.buffer, planPtr, n));
+        return JSON.parse(json) as VortexZoneMapPlan[];
+      });
+      if (res !== null) return res;
+      cap *= 4;
+    }
+    throw new Error("vb_plan_col_zones exceeded maximum buffer capacity");
+  }
+
+  planColumnZones(tail: Uint8Array, fileLength: number, colIdx: number): VortexZoneMapPlan[] {
+    assertValidTail(tail, fileLength);
+    return this.withAlloc(tail.length, 16, (tailPtr) => {
+      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+      return this.planColumnZonesWithTailPtr(tailPtr, tail.length, fileLength, colIdx);
+    });
+  }
+
+  private decodeZoneMapChunkWithTailPtr(
+    tailPtr: number,
+    tailLen: number,
+    fileLength: number,
+    colIdx: number,
+    zoneMapIdx: number,
+    seg: Uint8Array,
+    zoneOffset: number,
+    zoneRows: number,
+  ): VortexZoneTable {
+    if (
+      !Number.isSafeInteger(zoneOffset) ||
+      !Number.isSafeInteger(zoneRows) ||
+      zoneOffset < 0 ||
+      zoneRows < 0
+    ) {
+      throw new RangeError(`Invalid zone slice [${zoneOffset}, +${zoneRows})`);
+    }
+    return this.withAlloc(seg.length, 16, (segPtr) => {
+      new Uint8Array(this.exports.memory.buffer, segPtr, seg.length).set(seg);
       let cap = INITIAL_PLAN_CAP;
       for (let attempt = 0; attempt < MAX_GROWTH_ATTEMPTS; attempt++) {
-        const res = this.withAlloc(cap, 16, (planPtr) => {
-          const n = this.exports.vb_plan_col_chunks(
+        const res = this.withAlloc(cap, 16, (outPtr) => {
+          const n = this.exports.vb_decode_zone_map(
             tailPtr,
-            tail.length,
+            tailLen,
             BigInt(fileLength),
             colIdx,
-            BigInt(rowStart),
-            BigInt(rowEnd),
-            planPtr,
+            zoneMapIdx,
+            segPtr,
+            seg.length,
+            BigInt(zoneOffset),
+            BigInt(zoneRows),
+            outPtr,
             cap,
           );
           if (n === ERR_BUFFER_TOO_SMALL) return null;
-          if (n < 0) throw new Error(`vb_plan_col_chunks failed (${n})`);
-          const json = this.decoder.decode(new Uint8Array(this.exports.memory.buffer, planPtr, n));
-          return JSON.parse(json) as VortexChunkPlanItem[];
+          if (n < 0) throw new Error(`vb_decode_zone_map failed (${n})`);
+          const json = this.decoder.decode(new Uint8Array(this.exports.memory.buffer, outPtr, n));
+          return parseRawZoneTable(JSON.parse(json) as RawZoneTable);
         });
         if (res !== null) return res;
         cap *= 4;
       }
-      throw new Error("vb_plan_col_chunks exceeded maximum buffer capacity");
+      throw new Error("vb_decode_zone_map exceeded maximum buffer capacity");
     });
+  }
+
+  decodeZoneMapChunk(
+    tail: Uint8Array,
+    fileLength: number,
+    colIdx: number,
+    zoneMapIdx: number,
+    seg: Uint8Array,
+    zoneOffset: number,
+    zoneRows: number,
+  ): VortexZoneTable {
+    assertValidTail(tail, fileLength);
+    return this.withAlloc(tail.length, 16, (tailPtr) => {
+      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+      return this.decodeZoneMapChunkWithTailPtr(
+        tailPtr,
+        tail.length,
+        fileLength,
+        colIdx,
+        zoneMapIdx,
+        seg,
+        zoneOffset,
+        zoneRows,
+      );
+    });
+  }
+
+  async readColumnZoneMaps(
+    reader: RangeReader,
+    tail: Uint8Array,
+    colIdx: number,
+  ): Promise<VortexZoneTable[]> {
+    const map = await this.readColumnsZoneMaps(reader, tail, [colIdx]);
+    return map.get(colIdx) ?? [];
+  }
+
+  async readColumnsZoneMaps(
+    reader: RangeReader,
+    tail: Uint8Array,
+    colIndices: readonly number[],
+  ): Promise<Map<number, VortexZoneTable[]>> {
+    assertValidTail(tail, reader.byteLength);
+    const uniqueCols = Array.from(new Set(colIndices));
+    if (uniqueCols.length === 0) return new Map();
+
+    return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
+      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+
+      const plansByCol = new Map<number, VortexZoneMapPlan[]>();
+      const missingSeen = new Set<string>();
+      const missingRanges: { offset: number; length: number }[] = [];
+
+      for (const colIdx of uniqueCols) {
+        const plans = this.planColumnZonesWithTailPtr(
+          tailPtr,
+          tail.length,
+          reader.byteLength,
+          colIdx,
+        );
+        plansByCol.set(colIdx, plans);
+        for (const plan of plans) {
+          for (const ch of plan.chunks) {
+            assertSafeRange(ch.offset, ch.len, reader.byteLength);
+            if (sliceFromTail(tail, reader.byteLength, ch.offset, ch.len) === null) {
+              const key = `${ch.offset}:${ch.len}`;
+              if (!missingSeen.has(key)) {
+                missingSeen.add(key);
+                missingRanges.push({ offset: ch.offset, length: ch.len });
+              }
+            }
+          }
+        }
+      }
+
+      if (missingRanges.length > 0 && reader instanceof CoalescingRangeReader) {
+        await reader.prefetchRanges(missingRanges);
+      }
+
+      const result = new Map<number, VortexZoneTable[]>();
+      for (const colIdx of uniqueCols) {
+        const plans = plansByCol.get(colIdx) ?? [];
+        const tables: VortexZoneTable[] = [];
+        for (const plan of plans) {
+          let merged: VortexZoneTable | null = null;
+          for (const ch of plan.chunks) {
+            const seg =
+              sliceFromTail(tail, reader.byteLength, ch.offset, ch.len) ??
+              (await reader.readRange(ch.offset, ch.len));
+            const part = this.decodeZoneMapChunkWithTailPtr(
+              tailPtr,
+              tail.length,
+              reader.byteLength,
+              colIdx,
+              plan.zoneMapIndex,
+              seg,
+              ch.zoneOffset,
+              ch.zoneRows,
+            );
+            if (merged === null) {
+              merged = part;
+            } else {
+              for (const e of part.entries) {
+                merged.entries.push(e);
+              }
+            }
+          }
+          if (merged !== null) {
+            tables.push(merged);
+          }
+        }
+        result.set(colIdx, tables);
+      }
+      return result;
+    });
+  }
+
+  async pruneRowRanges(
+    reader: RangeReader,
+    tail: Uint8Array,
+    tailMeta: VortexTailMetadata,
+    predicate: VortexZonePredicate,
+  ): Promise<VortexRowRange[]> {
+    if (tailMeta.rows <= 0) return [];
+
+    const colIndexByName = new Map<string, number>();
+    for (let i = 0; i < tailMeta.columns.length; i++) {
+      const name = tailMeta.columns[i].name;
+      if (!colIndexByName.has(name)) {
+        colIndexByName.set(name, i);
+      }
+    }
+
+    const refColIndices: number[] = [];
+    for (const name of collectPredicateColumns(predicate)) {
+      const idx = colIndexByName.get(name);
+      if (idx !== undefined) {
+        refColIndices.push(idx);
+      }
+    }
+
+    const zoneMapsByCol = await this.readColumnsZoneMaps(reader, tail, refColIndices);
+    const makeFull = (): VortexRowRange[] => [{ start: 0, end: tailMeta.rows }];
+
+    const evaluate = (p: VortexZonePredicate): VortexRowRange[] => {
+      if ("predicates" in p) {
+        if (p.op === "and") {
+          let acc = makeFull();
+          for (const child of p.predicates) {
+            const sub = evaluate(child);
+            acc = intersectRowRanges(acc, sub);
+            if (acc.length === 0) return [];
+          }
+          return acc;
+        }
+        if (p.predicates.length === 0) return [];
+        let acc: VortexRowRange[] = [];
+        for (const child of p.predicates) {
+          const sub = evaluate(child);
+          acc = unionRowRanges(acc, sub);
+        }
+        return acc;
+      }
+      const colIdx = colIndexByName.get(p.column);
+      if (colIdx === undefined) {
+        return makeFull();
+      }
+      const tables = zoneMapsByCol.get(colIdx);
+      if (!tables || tables.length === 0) {
+        return makeFull();
+      }
+      let acc = makeFull();
+      for (const tbl of tables) {
+        const sub = pruneZoneTable(tbl, p);
+        acc = intersectRowRanges(acc, sub);
+        if (acc.length === 0) return [];
+      }
+      return acc;
+    };
+
+    return evaluate(predicate);
   }
 
   private decodeFlatI64(
@@ -582,6 +1441,112 @@ export class BloodVortexRuntime {
     );
   }
 
+  private async decodeI64PlanItems(
+    reader: RangeReader,
+    tailPtr: number,
+    tailLen: number,
+    colIdx: number,
+    plan: readonly VortexChunkPlanItem[],
+    rowStart: number,
+    rowEnd: number,
+    chunks: VortexI64Chunk[],
+  ): Promise<void> {
+    for (const item of plan) {
+      if (item.kind === "flat") {
+        assertSafeRange(item.offset, item.len, reader.byteLength);
+        const sliceStart = Math.max(0, rowStart - item.rowOffset);
+        const sliceEnd = Math.min(item.rows, rowEnd - item.rowOffset);
+        const sliceLen = sliceEnd - sliceStart;
+        if (sliceLen <= 0) continue;
+        const seg = await reader.readRange(item.offset, item.len);
+        const decoded = this.decodeFlatI64(
+          tailPtr,
+          tailLen,
+          reader.byteLength,
+          colIdx,
+          seg,
+          item.rows,
+          sliceStart,
+          sliceLen,
+        );
+        chunks.push({
+          rowOffset: item.rowOffset + sliceStart,
+          rows: decoded.values.length,
+          ...decoded,
+        });
+      } else if (item.kind === "dict") {
+        const overlappingCodes: {
+          cItem: VortexFlatChunkPlan;
+          sliceStart: number;
+          sliceLen: number;
+        }[] = [];
+        for (const cItem of item.codes) {
+          const sliceStart = Math.max(0, rowStart - cItem.rowOffset);
+          const sliceEnd = Math.min(cItem.rows, rowEnd - cItem.rowOffset);
+          const sliceLen = sliceEnd - sliceStart;
+          if (sliceLen > 0) {
+            overlappingCodes.push({ cItem, sliceStart, sliceLen });
+          }
+        }
+        if (overlappingCodes.length === 0) continue;
+
+        // Decode full dictionary values preserving exact positional indexing
+        const dictValues: bigint[] = [];
+        const dictValid: number[] = [];
+        for (const vItem of item.values) {
+          assertSafeRange(vItem.offset, vItem.len, reader.byteLength);
+          const vSeg = await reader.readRange(vItem.offset, vItem.len);
+          const decoded = this.decodeFlatI64(
+            tailPtr,
+            tailLen,
+            reader.byteLength,
+            colIdx,
+            vSeg,
+            vItem.rows,
+          );
+          for (let i = 0; i < decoded.values.length; i++) {
+            dictValues.push(decoded.values[i]);
+            dictValid.push(decoded.valid[i]);
+          }
+        }
+        for (const { cItem, sliceStart, sliceLen } of overlappingCodes) {
+          assertSafeRange(cItem.offset, cItem.len, reader.byteLength);
+          const cSeg = await reader.readRange(cItem.offset, cItem.len);
+          const codes = this.decodeDictCodes(
+            tailPtr,
+            tailLen,
+            reader.byteLength,
+            item.codesPtype,
+            cSeg,
+            cItem.rows,
+          );
+          const values = new BigInt64Array(sliceLen);
+          const valid = new Uint8Array(sliceLen);
+          for (let i = 0; i < sliceLen; i++) {
+            const code = codes[sliceStart + i];
+            if (code === NULL_SENTINEL_U32) {
+              values[i] = 0n;
+              valid[i] = 0;
+            } else if (code < dictValues.length) {
+              values[i] = dictValues[code];
+              valid[i] = dictValid[code];
+            } else {
+              throw new Error(`Dictionary code ${code} out of bounds (${dictValues.length})`);
+            }
+          }
+          chunks.push({
+            rowOffset: cItem.rowOffset + sliceStart,
+            rows: sliceLen,
+            values,
+            valid,
+          });
+        }
+      } else {
+        throw new Error(`Unsupported chunk plan kind in readI64ColumnRange`);
+      }
+    }
+  }
+
   async readI64ColumnRange(
     reader: RangeReader,
     tail: Uint8Array,
@@ -589,83 +1554,76 @@ export class BloodVortexRuntime {
     rowStart: number,
     rowEnd: number,
   ): Promise<VortexI64Chunk[]> {
-    const plan = this.planColumnChunks(tail, reader.byteLength, colIdx, rowStart, rowEnd);
+    assertValidRowRange(rowStart, rowEnd);
+    if (rowStart === rowEnd) return [];
     return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
       new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+      const plan = this.planColumnChunksWithTailPtr(
+        tailPtr,
+        tail.length,
+        reader.byteLength,
+        colIdx,
+        rowStart,
+        rowEnd,
+      );
       const chunks: VortexI64Chunk[] = [];
-      for (const item of plan) {
-        if (item.kind === "flat") {
-          assertSafeRange(item.offset, item.len, reader.byteLength);
-          const sliceStart = Math.max(0, rowStart - item.rowOffset);
-          const sliceEnd = Math.min(item.rows, rowEnd - item.rowOffset);
-          const sliceLen = sliceEnd - sliceStart;
-          if (sliceLen <= 0) continue;
-          const seg = await reader.readRange(item.offset, item.len);
-          const decoded = this.decodeFlatI64(
-            tailPtr,
-            tail.length,
-            reader.byteLength,
-            colIdx,
-            seg,
-            item.rows,
-            sliceStart,
-            sliceLen,
-          );
-          chunks.push({
-            rowOffset: item.rowOffset + sliceStart,
-            rows: decoded.values.length,
-            ...decoded,
-          });
-        } else if (item.kind === "dict") {
-          // Decode full dictionary values preserving exact positional indexing
-          const dictValues: bigint[] = [];
-          const dictValid: number[] = [];
-          for (const vItem of item.values) {
-            assertSafeRange(vItem.offset, vItem.len, reader.byteLength);
-            const vSeg = await reader.readRange(vItem.offset, vItem.len);
-            const decoded = this.decodeFlatI64(
-              tailPtr,
-              tail.length,
-              reader.byteLength,
-              colIdx,
-              vSeg,
-              vItem.rows,
-            );
-            for (let i = 0; i < decoded.values.length; i++) {
-              dictValues.push(decoded.values[i]);
-              dictValid.push(decoded.valid[i]);
-            }
-          }
-          for (const cItem of item.codes) {
-            assertSafeRange(cItem.offset, cItem.len, reader.byteLength);
-            const cSeg = await reader.readRange(cItem.offset, cItem.len);
-            const codes = this.decodeDictCodes(
-              tailPtr,
-              tail.length,
-              reader.byteLength,
-              item.codesPtype,
-              cSeg,
-              cItem.rows,
-            );
-            const values = new BigInt64Array(codes.length);
-            const valid = new Uint8Array(codes.length);
-            for (let i = 0; i < codes.length; i++) {
-              const code = codes[i];
-              if (code === NULL_SENTINEL_U32) {
-                values[i] = 0n;
-                valid[i] = 0;
-              } else if (code < dictValues.length) {
-                values[i] = dictValues[code];
-                valid[i] = dictValid[code];
-              } else {
-                throw new Error(`Dictionary code ${code} out of bounds (${dictValues.length})`);
-              }
-            }
-            chunks.push({ rowOffset: cItem.rowOffset, rows: codes.length, values, valid });
-          }
-        } else {
-          throw new Error(`Unsupported chunk plan kind in readI64ColumnRange`);
+      await this.decodeI64PlanItems(
+        reader,
+        tailPtr,
+        tail.length,
+        colIdx,
+        plan,
+        rowStart,
+        rowEnd,
+        chunks,
+      );
+      return chunks;
+    });
+  }
+
+  async readI64ColumnRanges(
+    reader: RangeReader,
+    tail: Uint8Array,
+    colIdx: number,
+    ranges: readonly VortexRowRange[],
+  ): Promise<VortexI64Chunk[]> {
+    const norm = normalizeRowRanges(ranges);
+    if (norm.length === 0) return [];
+    return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
+      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+      const planned = norm.map((r) => ({
+        range: r,
+        plan: this.planColumnChunksWithTailPtr(
+          tailPtr,
+          tail.length,
+          reader.byteLength,
+          colIdx,
+          r.start,
+          r.end,
+        ),
+      }));
+      if (reader instanceof CoalescingRangeReader) {
+        const seen = new Set<string>();
+        const byteRanges: { offset: number; length: number }[] = [];
+        for (const { range, plan } of planned) {
+          collectPlanByteRanges(plan, range.start, range.end, reader.byteLength, seen, byteRanges);
         }
+        if (byteRanges.length > 0) {
+          await reader.prefetchRanges(byteRanges);
+        }
+      }
+      const chunks: VortexI64Chunk[] = [];
+      for (const { range, plan } of planned) {
+        await this.decodeI64PlanItems(
+          reader,
+          tailPtr,
+          tail.length,
+          colIdx,
+          plan,
+          range.start,
+          range.end,
+          chunks,
+        );
       }
       return chunks;
     });
@@ -710,6 +1668,111 @@ export class BloodVortexRuntime {
     );
   }
 
+  private async decodeBoolPlanItems(
+    reader: RangeReader,
+    tailPtr: number,
+    tailLen: number,
+    colIdx: number,
+    plan: readonly VortexChunkPlanItem[],
+    rowStart: number,
+    rowEnd: number,
+    chunks: VortexBoolChunk[],
+  ): Promise<void> {
+    for (const item of plan) {
+      if (item.kind === "flat") {
+        assertSafeRange(item.offset, item.len, reader.byteLength);
+        const sliceStart = Math.max(0, rowStart - item.rowOffset);
+        const sliceEnd = Math.min(item.rows, rowEnd - item.rowOffset);
+        const sliceLen = sliceEnd - sliceStart;
+        if (sliceLen <= 0) continue;
+        const seg = await reader.readRange(item.offset, item.len);
+        const decoded = this.decodeFlatBool(
+          tailPtr,
+          tailLen,
+          reader.byteLength,
+          colIdx,
+          seg,
+          item.rows,
+          sliceStart,
+          sliceLen,
+        );
+        chunks.push({
+          rowOffset: item.rowOffset + sliceStart,
+          rows: decoded.values.length,
+          ...decoded,
+        });
+      } else if (item.kind === "dict") {
+        const overlappingCodes: {
+          cItem: VortexFlatChunkPlan;
+          sliceStart: number;
+          sliceLen: number;
+        }[] = [];
+        for (const cItem of item.codes) {
+          const sliceStart = Math.max(0, rowStart - cItem.rowOffset);
+          const sliceEnd = Math.min(cItem.rows, rowEnd - cItem.rowOffset);
+          const sliceLen = sliceEnd - sliceStart;
+          if (sliceLen > 0) {
+            overlappingCodes.push({ cItem, sliceStart, sliceLen });
+          }
+        }
+        if (overlappingCodes.length === 0) continue;
+
+        const dictValues: number[] = [];
+        const dictValid: number[] = [];
+        for (const vItem of item.values) {
+          assertSafeRange(vItem.offset, vItem.len, reader.byteLength);
+          const vSeg = await reader.readRange(vItem.offset, vItem.len);
+          const decoded = this.decodeFlatBool(
+            tailPtr,
+            tailLen,
+            reader.byteLength,
+            colIdx,
+            vSeg,
+            vItem.rows,
+          );
+          for (let i = 0; i < decoded.values.length; i++) {
+            dictValues.push(decoded.values[i]);
+            dictValid.push(decoded.valid[i]);
+          }
+        }
+        for (const { cItem, sliceStart, sliceLen } of overlappingCodes) {
+          assertSafeRange(cItem.offset, cItem.len, reader.byteLength);
+          const cSeg = await reader.readRange(cItem.offset, cItem.len);
+          const codes = this.decodeDictCodes(
+            tailPtr,
+            tailLen,
+            reader.byteLength,
+            item.codesPtype,
+            cSeg,
+            cItem.rows,
+          );
+          const values = new Uint8Array(sliceLen);
+          const valid = new Uint8Array(sliceLen);
+          for (let i = 0; i < sliceLen; i++) {
+            const code = codes[sliceStart + i];
+            if (code === NULL_SENTINEL_U32) {
+              values[i] = 0;
+              valid[i] = 0;
+            } else if (code < dictValues.length) {
+              values[i] = dictValues[code];
+              valid[i] = dictValid[code];
+            } else {
+              throw new Error(`Dictionary code ${code} out of bounds (${dictValues.length})`);
+            }
+          }
+          chunks.push({
+            rowOffset: cItem.rowOffset + sliceStart,
+            rows: sliceLen,
+            values,
+            valid,
+          });
+        }
+      } else {
+        throw new Error("Unsupported chunk plan kind in readBoolColumnRange");
+      }
+    }
+  }
+
   async readBoolColumnRange(
     reader: RangeReader,
     tail: Uint8Array,
@@ -717,85 +1780,167 @@ export class BloodVortexRuntime {
     rowStart: number,
     rowEnd: number,
   ): Promise<VortexBoolChunk[]> {
-    const plan = this.planColumnChunks(tail, reader.byteLength, colIdx, rowStart, rowEnd);
+    assertValidRowRange(rowStart, rowEnd);
+    if (rowStart === rowEnd) return [];
     return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
       new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+      const plan = this.planColumnChunksWithTailPtr(
+        tailPtr,
+        tail.length,
+        reader.byteLength,
+        colIdx,
+        rowStart,
+        rowEnd,
+      );
       const chunks: VortexBoolChunk[] = [];
-      for (const item of plan) {
-        if (item.kind === "flat") {
-          assertSafeRange(item.offset, item.len, reader.byteLength);
-          const sliceStart = Math.max(0, rowStart - item.rowOffset);
-          const sliceEnd = Math.min(item.rows, rowEnd - item.rowOffset);
-          const sliceLen = sliceEnd - sliceStart;
-          if (sliceLen <= 0) continue;
-          const seg = await reader.readRange(item.offset, item.len);
-          const decoded = this.decodeFlatBool(
-            tailPtr,
-            tail.length,
-            reader.byteLength,
-            colIdx,
-            seg,
-            item.rows,
-            sliceStart,
-            sliceLen,
-          );
-          chunks.push({
-            rowOffset: item.rowOffset + sliceStart,
-            rows: decoded.values.length,
-            ...decoded,
-          });
-        } else if (item.kind === "dict") {
-          const dictValues: number[] = [];
-          const dictValid: number[] = [];
-          for (const vItem of item.values) {
-            assertSafeRange(vItem.offset, vItem.len, reader.byteLength);
-            const vSeg = await reader.readRange(vItem.offset, vItem.len);
-            const decoded = this.decodeFlatBool(
-              tailPtr,
-              tail.length,
-              reader.byteLength,
-              colIdx,
-              vSeg,
-              vItem.rows,
-            );
-            for (let i = 0; i < decoded.values.length; i++) {
-              dictValues.push(decoded.values[i]);
-              dictValid.push(decoded.valid[i]);
-            }
-          }
-          for (const cItem of item.codes) {
-            assertSafeRange(cItem.offset, cItem.len, reader.byteLength);
-            const cSeg = await reader.readRange(cItem.offset, cItem.len);
-            const codes = this.decodeDictCodes(
-              tailPtr,
-              tail.length,
-              reader.byteLength,
-              item.codesPtype,
-              cSeg,
-              cItem.rows,
-            );
-            const values = new Uint8Array(codes.length);
-            const valid = new Uint8Array(codes.length);
-            for (let i = 0; i < codes.length; i++) {
-              const code = codes[i];
-              if (code === NULL_SENTINEL_U32) {
-                values[i] = 0;
-                valid[i] = 0;
-              } else if (code < dictValues.length) {
-                values[i] = dictValues[code];
-                valid[i] = dictValid[code];
-              } else {
-                throw new Error(`Dictionary code ${code} out of bounds (${dictValues.length})`);
-              }
-            }
-            chunks.push({ rowOffset: cItem.rowOffset, rows: codes.length, values, valid });
-          }
-        } else {
-          throw new Error("Unsupported chunk plan kind in readBoolColumnRange");
+      await this.decodeBoolPlanItems(
+        reader,
+        tailPtr,
+        tail.length,
+        colIdx,
+        plan,
+        rowStart,
+        rowEnd,
+        chunks,
+      );
+      return chunks;
+    });
+  }
+
+  async readBoolColumnRanges(
+    reader: RangeReader,
+    tail: Uint8Array,
+    colIdx: number,
+    ranges: readonly VortexRowRange[],
+  ): Promise<VortexBoolChunk[]> {
+    const norm = normalizeRowRanges(ranges);
+    if (norm.length === 0) return [];
+    return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
+      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+      const planned = norm.map((r) => ({
+        range: r,
+        plan: this.planColumnChunksWithTailPtr(
+          tailPtr,
+          tail.length,
+          reader.byteLength,
+          colIdx,
+          r.start,
+          r.end,
+        ),
+      }));
+      if (reader instanceof CoalescingRangeReader) {
+        const seen = new Set<string>();
+        const byteRanges: { offset: number; length: number }[] = [];
+        for (const { range, plan } of planned) {
+          collectPlanByteRanges(plan, range.start, range.end, reader.byteLength, seen, byteRanges);
         }
+        if (byteRanges.length > 0) {
+          await reader.prefetchRanges(byteRanges);
+        }
+      }
+      const chunks: VortexBoolChunk[] = [];
+      for (const { range, plan } of planned) {
+        await this.decodeBoolPlanItems(
+          reader,
+          tailPtr,
+          tail.length,
+          colIdx,
+          plan,
+          range.start,
+          range.end,
+          chunks,
+        );
       }
       return chunks;
     });
+  }
+
+  private async decodeDictStrPlanItems(
+    reader: RangeReader,
+    tailPtr: number,
+    tailLen: number,
+    colIdx: number,
+    plan: readonly VortexChunkPlanItem[],
+    rowStart: number,
+    rowEnd: number,
+    onChunk: (chunk: VortexDictStrChunk) => void,
+  ): Promise<void> {
+    for (const item of plan) {
+      if (item.kind === "flat") {
+        assertSafeRange(item.offset, item.len, reader.byteLength);
+        const sliceStart = Math.max(0, rowStart - item.rowOffset);
+        const sliceEnd = Math.min(item.rows, rowEnd - item.rowOffset);
+        const sliceLen = sliceEnd - sliceStart;
+        if (sliceLen <= 0) continue;
+        const seg = await reader.readRange(item.offset, item.len);
+        const decoded = this.decodeFlatDictStr(
+          tailPtr,
+          tailLen,
+          reader.byteLength,
+          colIdx,
+          seg,
+          item.rows,
+          sliceStart,
+          sliceLen,
+        );
+        onChunk({ rowOffset: item.rowOffset + sliceStart, rows: sliceLen, ...decoded });
+      } else if (item.kind === "dict") {
+        const overlappingCodes: {
+          cItem: VortexFlatChunkPlan;
+          sliceStart: number;
+          sliceEnd: number;
+          sliceLen: number;
+        }[] = [];
+        for (const cItem of item.codes) {
+          const sliceStart = Math.max(0, rowStart - cItem.rowOffset);
+          const sliceEnd = Math.min(cItem.rows, rowEnd - cItem.rowOffset);
+          const sliceLen = sliceEnd - sliceStart;
+          if (sliceLen > 0) {
+            overlappingCodes.push({ cItem, sliceStart, sliceEnd, sliceLen });
+          }
+        }
+        if (overlappingCodes.length === 0) continue;
+
+        const dict: (string | null)[] = [];
+        for (const vItem of item.values) {
+          assertSafeRange(vItem.offset, vItem.len, reader.byteLength);
+          const vSeg = await reader.readRange(vItem.offset, vItem.len);
+          const part = this.decodeFlatStrRaw(
+            tailPtr,
+            tailLen,
+            reader.byteLength,
+            colIdx,
+            vSeg,
+            vItem.rows,
+          );
+          for (const s of part) dict.push(s);
+        }
+        for (const { cItem, sliceStart, sliceEnd, sliceLen } of overlappingCodes) {
+          assertSafeRange(cItem.offset, cItem.len, reader.byteLength);
+          const cSeg = await reader.readRange(cItem.offset, cItem.len);
+          const codes = this.decodeDictCodes(
+            tailPtr,
+            tailLen,
+            reader.byteLength,
+            item.codesPtype,
+            cSeg,
+            cItem.rows,
+          );
+          const slicedCodes =
+            sliceStart === 0 && sliceLen === codes.length
+              ? codes
+              : codes.slice(sliceStart, sliceEnd);
+          onChunk({
+            rowOffset: cItem.rowOffset + sliceStart,
+            rows: sliceLen,
+            codes: slicedCodes,
+            dict,
+          });
+        }
+      } else {
+        throw new Error(`Unsupported chunk plan kind in streamDictStrColumnRange`);
+      }
+    }
   }
 
   async streamDictStrColumnRange(
@@ -806,60 +1951,28 @@ export class BloodVortexRuntime {
     rowEnd: number,
     onChunk: (chunk: VortexDictStrChunk) => void,
   ): Promise<void> {
-    const plan = this.planColumnChunks(tail, reader.byteLength, colIdx, rowStart, rowEnd);
+    assertValidRowRange(rowStart, rowEnd);
+    if (rowStart === rowEnd) return;
     await this.withAllocAsync(tail.length, 16, async (tailPtr) => {
       new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
-      for (const item of plan) {
-        if (item.kind === "flat") {
-          assertSafeRange(item.offset, item.len, reader.byteLength);
-          const sliceStart = Math.max(0, rowStart - item.rowOffset);
-          const sliceEnd = Math.min(item.rows, rowEnd - item.rowOffset);
-          const sliceLen = sliceEnd - sliceStart;
-          if (sliceLen <= 0) continue;
-          const seg = await reader.readRange(item.offset, item.len);
-          const decoded = this.decodeFlatDictStr(
-            tailPtr,
-            tail.length,
-            reader.byteLength,
-            colIdx,
-            seg,
-            item.rows,
-            sliceStart,
-            sliceLen,
-          );
-          onChunk({ rowOffset: item.rowOffset + sliceStart, rows: sliceLen, ...decoded });
-        } else if (item.kind === "dict") {
-          const dict: (string | null)[] = [];
-          for (const vItem of item.values) {
-            assertSafeRange(vItem.offset, vItem.len, reader.byteLength);
-            const vSeg = await reader.readRange(vItem.offset, vItem.len);
-            const part = this.decodeFlatStrRaw(
-              tailPtr,
-              tail.length,
-              reader.byteLength,
-              colIdx,
-              vSeg,
-              vItem.rows,
-            );
-            for (const s of part) dict.push(s);
-          }
-          for (const cItem of item.codes) {
-            assertSafeRange(cItem.offset, cItem.len, reader.byteLength);
-            const cSeg = await reader.readRange(cItem.offset, cItem.len);
-            const codes = this.decodeDictCodes(
-              tailPtr,
-              tail.length,
-              reader.byteLength,
-              item.codesPtype,
-              cSeg,
-              cItem.rows,
-            );
-            onChunk({ rowOffset: cItem.rowOffset, rows: codes.length, codes, dict });
-          }
-        } else {
-          throw new Error(`Unsupported chunk plan kind in streamDictStrColumnRange`);
-        }
-      }
+      const plan = this.planColumnChunksWithTailPtr(
+        tailPtr,
+        tail.length,
+        reader.byteLength,
+        colIdx,
+        rowStart,
+        rowEnd,
+      );
+      await this.decodeDictStrPlanItems(
+        reader,
+        tailPtr,
+        tail.length,
+        colIdx,
+        plan,
+        rowStart,
+        rowEnd,
+        onChunk,
+      );
     });
   }
 
@@ -875,6 +1988,56 @@ export class BloodVortexRuntime {
       chunks.push(chunk);
     });
     return chunks;
+  }
+
+  async readDictStrColumnRanges(
+    reader: RangeReader,
+    tail: Uint8Array,
+    colIdx: number,
+    ranges: readonly VortexRowRange[],
+  ): Promise<VortexDictStrChunk[]> {
+    const norm = normalizeRowRanges(ranges);
+    if (norm.length === 0) return [];
+    return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
+      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+      const planned = norm.map((r) => ({
+        range: r,
+        plan: this.planColumnChunksWithTailPtr(
+          tailPtr,
+          tail.length,
+          reader.byteLength,
+          colIdx,
+          r.start,
+          r.end,
+        ),
+      }));
+      if (reader instanceof CoalescingRangeReader) {
+        const seen = new Set<string>();
+        const byteRanges: { offset: number; length: number }[] = [];
+        for (const { range, plan } of planned) {
+          collectPlanByteRanges(plan, range.start, range.end, reader.byteLength, seen, byteRanges);
+        }
+        if (byteRanges.length > 0) {
+          await reader.prefetchRanges(byteRanges);
+        }
+      }
+      const chunks: VortexDictStrChunk[] = [];
+      for (const { range, plan } of planned) {
+        await this.decodeDictStrPlanItems(
+          reader,
+          tailPtr,
+          tail.length,
+          colIdx,
+          plan,
+          range.start,
+          range.end,
+          (chunk) => {
+            chunks.push(chunk);
+          },
+        );
+      }
+      return chunks;
+    });
   }
 }
 

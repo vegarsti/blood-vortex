@@ -1,0 +1,1056 @@
+namespace blood_vortex.pco
+
+// ============================================================================
+// Pure-Blood Pcodec (vortex.pco) decompressor
+// Supports Pco format versions 0..4.1, modes Classic / IntMult / FloatMult /
+// FloatQuant / Dict, delta encodings NoOp / Consecutive / Lookback / Conv1,
+// and all integer & float primitive types (u8..u64, i8..i64, f32, f64).
+// ============================================================================
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+priv fn mask_for(bits: u64) -> u64 {
+    match bits {
+        8 => 0xFF,
+        16 => 0xFFFF,
+        32 => 0xFFFF_FFFF,
+        _ => 0xFFFF_FFFF_FFFF_FFFF,
+    }
+}
+
+priv fn mid_for(bits: u64) -> u64 {
+    1u64 << (bits - 1)
+}
+
+priv fn toggle_center(x: u64, bits: u64) -> u64 {
+    (x ^ mid_for(bits)) & mask_for(bits)
+}
+
+priv fn offset_bits_width(latent_bits: u64) -> u64 {
+    match latent_bits {
+        8 => 4,
+        16 => 5,
+        32 => 6,
+        _ => 7,
+    }
+}
+
+// ============================================================================
+// Little-endian bit reader
+// ============================================================================
+
+@derive(Copy)
+priv struct BitReader {
+    pub byte_pos: u64
+    pub bit_pos: u64
+}
+
+priv fn BitReader.new() -> BitReader {
+    BitReader { byte_pos: 0, bit_pos: 0 }
+}
+
+priv fn BitReader.read_bits(mut r: BitReader, buf: [u8], n: u64) -> u64 fails { blood_vortex.fb.ParseError } {
+    if n == 0 {
+        return 0
+    }
+    let out: u64 = 0
+    let filled: u64 = 0
+    while filled < n {
+        if r.byte_pos >= buf.len() {
+            fail blood_vortex.fb.ParseError.Truncated { at: r.byte_pos }
+        }
+        let avail = 8 - r.bit_pos
+        let take = if n - filled < avail { n - filled } else { avail }
+        let mask = (1u64 << take) - 1
+        let bits = (buf[r.byte_pos].to_u64() >> r.bit_pos) & mask
+        out = out | (bits << filled)
+        filled = filled + take
+        r.bit_pos = r.bit_pos + take
+        if r.bit_pos == 8 {
+            r.bit_pos = 0
+            r.byte_pos = r.byte_pos + 1
+        }
+    }
+    out
+}
+
+priv fn BitReader.align_byte(mut r: BitReader, buf: [u8]) fails { blood_vortex.fb.ParseError } {
+    if r.bit_pos != 0 {
+        let rem = 8 - r.bit_pos
+        let _ = r.read_bits(buf, rem)?
+    }
+}
+
+// ============================================================================
+// Ordered-latent bijections for floats & integers
+// ============================================================================
+
+priv fn f32_to_latent_ordered(f: f32) -> u64 {
+    let bits = std.f32.to_bits(f).to_u64()
+    if (bits & 0x8000_0000) != 0 {
+        (~bits) & 0xFFFF_FFFF
+    } else {
+        bits ^ 0x8000_0000
+    }
+}
+
+priv fn f32_from_latent_ordered(l: u64) -> f32 {
+    let bits = if (l & 0x8000_0000) != 0 {
+        l ^ 0x8000_0000
+    } else {
+        (~l) & 0xFFFF_FFFF
+    }
+    std.f32.from_bits(bits.to_u32())
+}
+
+priv fn f64_to_latent_ordered(f: f64) -> u64 {
+    let bits = std.f64.to_bits(f)
+    if (bits & 0x8000_0000_0000_0000) != 0 {
+        ~bits
+    } else {
+        bits ^ 0x8000_0000_0000_0000
+    }
+}
+
+priv fn f64_from_latent_ordered(l: u64) -> f64 {
+    let bits = if (l & 0x8000_0000_0000_0000) != 0 {
+        l ^ 0x8000_0000_0000_0000
+    } else {
+        ~l
+    }
+    std.f64.from_bits(bits)
+}
+
+priv fn int_float_from_latent_f32(l: u64) -> f32 {
+    let sign: u64 = 0x8000_0000
+    let abs_mask: u64 = 0x7FFF_FFFF
+    let gpi: u64 = 1u64 << 24 // 16777216
+    let gpi_bits: u64 = std.f32.to_bits(16777216.0f32).to_u64()
+    let gpi_offset: u64 = wrap_sub_u64(gpi_bits, gpi) & 0xFFFF_FFFF
+    let is_neg = (l & sign) == 0
+    let abs_int = if is_neg { (~l) & abs_mask } else { l & abs_mask }
+    let abs_bits: u64 = if abs_int < gpi {
+        std.f32.to_bits(abs_int.to_f32()).to_u64()
+    } else {
+        wrap_add_u64(abs_int, gpi_offset) & 0xFFFF_FFFF
+    }
+    let out_bits = if is_neg { abs_bits | sign } else { abs_bits }
+    std.f32.from_bits(out_bits.to_u32())
+}
+
+priv fn int_float_from_latent_f64(l: u64) -> f64 {
+    let sign: u64 = 0x8000_0000_0000_0000
+    let abs_mask: u64 = 0x7FFF_FFFF_FFFF_FFFF
+    let gpi: u64 = 1u64 << 53 // 9007199254740992
+    let gpi_bits: u64 = std.f64.to_bits(9007199254740992.0)
+    let gpi_offset: u64 = wrap_sub_u64(gpi_bits, gpi)
+    let is_neg = (l & sign) == 0
+    let abs_int = if is_neg { (~l) & abs_mask } else { l & abs_mask }
+    let abs_bits: u64 = if abs_int < gpi {
+        std.f64.to_bits(abs_int.to_f64())
+    } else {
+        wrap_add_u64(abs_int, gpi_offset)
+    }
+    let out_bits = if is_neg { abs_bits | sign } else { abs_bits }
+    std.f64.from_bits(out_bits)
+}
+
+priv fn signed_from_latent(l: u64, bits: u64) -> i64 {
+    let shifted = toggle_center(l, bits)
+    match bits {
+        8 => shifted.to_u8().to_i8().to_i64(),
+        16 => shifted.to_u16().to_i16().to_i64(),
+        32 => shifted.to_u32().to_i32().to_i64(),
+        _ => shifted.to_i64(),
+    }
+}
+
+// ============================================================================
+// Chunk metadata & tANS table construction
+// ============================================================================
+
+priv enum PcoMode {
+    Classic
+    IntMult { base: u64 }
+    FloatMult { base_latent: u64 }
+    FloatQuant { k: u64 }
+    Dict { dict: Vec<u64> }
+}
+
+priv enum PcoDeltaEnc {
+    NoOp
+    Consecutive { order: u64, secondary_uses_delta: bool }
+    Lookback { window_n_log: u64, state_n_log: u64, secondary_uses_delta: bool }
+    Conv1 { quantization: u64, bias: i64, weights: Vec<i64> }
+}
+
+priv enum VarDeltaEnc {
+    NoOp
+    Consecutive { order: u64 }
+    Lookback { window_n: u64, state_n: u64 }
+    Conv1 { quantization: u64, bias: i64, weights: Vec<i64> }
+}
+
+priv fn var_delta_state_n(enc: VarDeltaEnc) -> u64 {
+    match enc {
+        .NoOp => 0,
+        .Consecutive { order } => order,
+        .Lookback { state_n, .. } => state_n,
+        .Conv1 { weights, .. } => weights.len(),
+    }
+}
+
+@derive(Copy)
+priv struct AnsNode {
+    pub next_state_base: u16
+    pub offset_bits: u8
+    pub bits_to_read: u8
+}
+
+priv struct LatentVarMeta {
+    pub latent_bits: u64
+    pub ans_size_log: u64
+    pub n_bins: u64
+    pub nodes: Vec<AnsNode>
+    pub state_lowers: Vec<u64>
+    pub delta_enc: VarDeltaEnc
+}
+
+priv struct ChunkMeta {
+    pub mode: PcoMode
+    pub delta_enc: PcoDeltaEnc
+    pub has_delta_var: bool
+    pub delta_var: Option<LatentVarMeta>
+    pub primary_var: LatentVarMeta
+    pub secondary_var: Option<LatentVarMeta>
+}
+
+priv fn build_latent_var_meta(
+    mut br: BitReader,
+    buf: [u8],
+    latent_bits: u64,
+    move delta_enc: VarDeltaEnc,
+) -> LatentVarMeta fails { blood_vortex.fb.ParseError } {
+    let ans_size_log = br.read_bits(buf, 4)?
+    let n_bins = br.read_bits(buf, 15)?
+    if ans_size_log > 14 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "pco ans_size_log exceeds 14" }
+    }
+    let table_size: u64 = 1u64 << ans_size_log
+    if n_bins > table_size {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "pco n_bins exceeds table size" }
+    }
+
+    let weights = Vec.with_capacity<u64>(if n_bins == 0 { 1 } else { n_bins })
+    let lowers = Vec.with_capacity<u64>(if n_bins == 0 { 1 } else { n_bins })
+    let offset_bits_list = Vec.with_capacity<u8>(if n_bins == 0 { 1 } else { n_bins })
+    let ob_w = offset_bits_width(latent_bits)
+
+    let total_weight: u64 = 0
+    for _ in 0..n_bins {
+        let w = br.read_bits(buf, ans_size_log)? + 1
+        let lo = br.read_bits(buf, latent_bits)?
+        let ob = br.read_bits(buf, ob_w)?
+        if ob > latent_bits {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "pco bin offset_bits exceeds latent size" }
+        }
+        weights.push(w)
+        lowers.push(lo)
+        offset_bits_list.push(ob.to_u8())
+        total_weight = total_weight + w
+    }
+
+    if n_bins == 0 {
+        weights.push(1)
+        lowers.push(0)
+        offset_bits_list.push(0)
+        total_weight = 1
+    }
+    if total_weight != table_size {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "pco bin weight sum != tANS table size" }
+    }
+
+    // spread_state_symbols
+    let state_symbols = Vec.filled<u64>(table_size, 0)
+    let stride = (3 * table_size) / 5
+    if (stride & 1) == 0 {
+        stride = stride + 1
+    }
+    let mod_mask = table_size - 1
+    let step: u64 = 0
+    for sym in 0..weights.len() {
+        let w = weights[sym]
+        for _ in 0..w {
+            let sidx = (stride * step) & mod_mask
+            state_symbols[sidx] = sym
+            step = step + 1
+        }
+    }
+
+    // Build Decoder nodes + state_lowers
+    let symbol_x_s = weights.clone()
+    let nodes = Vec.with_capacity<AnsNode>(table_size)
+    let state_lowers = Vec.with_capacity<u64>(table_size)
+    for s in 0..table_size {
+        let sym = state_symbols[s]
+        let x = symbol_x_s[sym]
+        let btr: u64 = 0
+        while (x << btr) < table_size {
+            btr = btr + 1
+        }
+        let next_base = (x << btr) - table_size
+        nodes.push(AnsNode {
+            next_state_base: next_base.to_u16(),
+            offset_bits: offset_bits_list[sym],
+            bits_to_read: btr.to_u8(),
+        })
+        state_lowers.push(lowers[sym])
+        symbol_x_s[sym] = x + 1
+    }
+
+    LatentVarMeta {
+        latent_bits,
+        ans_size_log,
+        n_bins,
+        nodes: move nodes,
+        state_lowers: move state_lowers,
+        delta_enc: move delta_enc,
+    }
+}
+
+priv fn make_var_delta_enc(enc: PcoDeltaEnc, is_secondary: bool) -> VarDeltaEnc {
+    match enc {
+        .NoOp => VarDeltaEnc.NoOp,
+        .Consecutive { order, secondary_uses_delta } => {
+            if is_secondary && !secondary_uses_delta {
+                VarDeltaEnc.NoOp
+            } else {
+                VarDeltaEnc.Consecutive { order }
+            }
+        }
+        .Lookback { window_n_log, state_n_log, secondary_uses_delta } => {
+            if is_secondary && !secondary_uses_delta {
+                VarDeltaEnc.NoOp
+            } else {
+                VarDeltaEnc.Lookback {
+                    window_n: 1u64 << window_n_log,
+                    state_n: 1u64 << state_n_log,
+                }
+            }
+        }
+        .Conv1 { quantization, bias, weights } => {
+            if is_secondary {
+                VarDeltaEnc.NoOp
+            } else {
+                VarDeltaEnc.Conv1 { quantization, bias, weights: weights.clone() }
+            }
+        }
+    }
+}
+
+priv fn parse_chunk_meta(
+    buf: [u8],
+    major_ver: u8,
+    dtype_bits: u64,
+) -> ChunkMeta fails { blood_vortex.fb.ParseError } {
+    let br = BitReader.new()
+    let mode_tag = br.read_bits(buf, 4)?
+    let mode = match mode_tag {
+        0 => PcoMode.Classic,
+        1 => {
+            if major_ver == 0 {
+                fail blood_vortex.fb.ParseError.Unsupported { msg: "pco v0 old GCD mode unsupported" }
+            }
+            let base = br.read_bits(buf, dtype_bits)?
+            PcoMode.IntMult { base }
+        }
+        2 => {
+            let base_latent = br.read_bits(buf, dtype_bits)?
+            PcoMode.FloatMult { base_latent }
+        }
+        3 => {
+            let k = br.read_bits(buf, 8)?
+            PcoMode.FloatQuant { k }
+        }
+        4 => {
+            let dict_len = br.read_bits(buf, 25)?
+            br.align_byte(buf)?
+            let dict = Vec.with_capacity<u64>(dict_len)
+            for _ in 0..dict_len {
+                dict.push(br.read_bits(buf, dtype_bits)?)
+            }
+            PcoMode.Dict { dict: move dict }
+        }
+        _ => fail blood_vortex.fb.ParseError.Invalid { msg: "unknown pco mode: ${mode_tag}" }
+    }
+
+    let delta_enc = if major_ver < 3 {
+        let order = br.read_bits(buf, 3)?
+        if order == 0 {
+            PcoDeltaEnc.NoOp
+        } else {
+            PcoDeltaEnc.Consecutive { order, secondary_uses_delta: false }
+        }
+    } else {
+        let dtag = br.read_bits(buf, 4)?
+        match dtag {
+            0 => PcoDeltaEnc.NoOp,
+            1 => {
+                let order = br.read_bits(buf, 3)?
+                if order == 0 {
+                    fail blood_vortex.fb.ParseError.Invalid { msg: "pco consecutive delta order cannot be 0" }
+                }
+                let sec = br.read_bits(buf, 1)? != 0
+                PcoDeltaEnc.Consecutive { order, secondary_uses_delta: sec }
+            }
+            2 => {
+                let window_n_log = 1 + br.read_bits(buf, 5)?
+                let state_n_log = br.read_bits(buf, 4)?
+                let sec = br.read_bits(buf, 1)? != 0
+                if window_n_log > 20 || state_n_log > window_n_log {
+                    fail blood_vortex.fb.ParseError.Invalid { msg: "pco lookback window/state log invalid" }
+                }
+                PcoDeltaEnc.Lookback { window_n_log, state_n_log, secondary_uses_delta: sec }
+            }
+            3 => {
+                let quantization = br.read_bits(buf, 5)?
+                let bias_u = br.read_bits(buf, 64)?
+                let bias = signed_from_latent(bias_u, 64)
+                let order = 1 + br.read_bits(buf, 5)?
+                let weights = Vec.with_capacity<i64>(order)
+                for _ in 0..order {
+                    let wu = br.read_bits(buf, 32)?
+                    weights.push(signed_from_latent(wu, 32))
+                }
+                PcoDeltaEnc.Conv1 { quantization, bias, weights: move weights }
+            }
+            _ => fail blood_vortex.fb.ParseError.Invalid { msg: "unknown pco delta encoding: ${dtag}" }
+        }
+    }
+
+    let has_delta_var = match delta_enc {
+        .Lookback { .. } => true,
+        _ => false,
+    }
+    let delta_var: Option<LatentVarMeta> = if has_delta_var {
+        .Some(build_latent_var_meta(mut br, buf, 32, move VarDeltaEnc.NoOp)?)
+    } else {
+        .None
+    }
+
+    let primary_bits = match mode {
+        .Dict { .. } => 32u64,
+        _ => dtype_bits,
+    }
+    let primary_delta = make_var_delta_enc(delta_enc, false)
+    let primary_var = build_latent_var_meta(mut br, buf, primary_bits, move primary_delta)?
+
+    let has_secondary = match mode {
+        .IntMult { .. } | .FloatMult { .. } | .FloatQuant { .. } => true,
+        _ => false,
+    }
+    let secondary_var: Option<LatentVarMeta> = if has_secondary {
+        let sec_delta = make_var_delta_enc(delta_enc, true)
+        .Some(build_latent_var_meta(mut br, buf, dtype_bits, move sec_delta)?)
+    } else {
+        .None
+    }
+
+    br.align_byte(buf)?
+
+    ChunkMeta {
+        mode: move mode,
+        delta_enc: move delta_enc,
+        has_delta_var,
+        delta_var: move delta_var,
+        primary_var: move primary_var,
+        secondary_var: move secondary_var,
+    }
+}
+
+// ============================================================================
+// Page decompression state & per-batch decoding
+// ============================================================================
+
+priv struct VarPageState {
+    pub ans_states: Vec<u64>   // 4 interleaved state indices
+    pub delta_state: Vec<u64>  // Consecutive / Conv1 moments, or Lookback window buffer
+    pub window_pos: u64        // Only used for Lookback
+}
+
+priv fn init_var_page_state(
+    mut br: BitReader,
+    buf: [u8],
+    meta: LatentVarMeta,
+) -> VarPageState fails { blood_vortex.fb.ParseError } {
+    let state_n = var_delta_state_n(meta.delta_enc)
+    let stored = Vec.with_capacity<u64>(state_n)
+    for _ in 0..state_n {
+        stored.push(br.read_bits(buf, meta.latent_bits)?)
+    }
+    let ans_states = Vec.with_capacity<u64>(4)
+    let table_size = 1u64 << meta.ans_size_log
+    for _ in 0..4 {
+        let st = br.read_bits(buf, meta.ans_size_log)?
+        if st >= table_size {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "pco ans initial state out of bounds" }
+        }
+        ans_states.push(st)
+    }
+
+    match meta.delta_enc {
+        .Lookback { window_n, state_n: sn } => {
+            let max_w = if window_n > 256 { window_n } else { 256 }
+            let buf_n = max_w * 2
+            let wbuf = Vec.filled<u64>(buf_n, 0)
+            let start = window_n - sn
+            for i in 0..sn {
+                wbuf[start + i] = stored[i]
+            }
+            VarPageState {
+                ans_states: move ans_states,
+                delta_state: move wbuf,
+                window_pos: window_n,
+            }
+        }
+        _ => VarPageState {
+            ans_states: move ans_states,
+            delta_state: move stored,
+            window_pos: 0,
+        },
+    }
+}
+
+priv fn read_batch_pre_delta(
+    mut br: BitReader,
+    buf: [u8],
+    meta: LatentVarMeta,
+    mut st: VarPageState,
+    pre_n: u64,
+    out_n: u64,
+) -> Vec<u64> fails { blood_vortex.fb.ParseError } {
+    let out = Vec.filled<u64>(out_n, 0)
+    if pre_n == 0 {
+        return move out
+    }
+    if meta.n_bins == 0 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "pco non-empty batch with 0 bins" }
+    }
+    let mask = mask_for(meta.latent_bits)
+
+    let ob_list = Vec.with_capacity<u8>(pre_n)
+    if meta.n_bins > 1 {
+        for i in 0..pre_n {
+            let lane = i & 3
+            let sidx = st.ans_states[lane]
+            let node = meta.nodes[sidx]
+            let btr = node.bits_to_read.to_u64()
+            let ans_bits = br.read_bits(buf, btr)?
+            out[i] = meta.state_lowers[sidx]
+            ob_list.push(node.offset_bits)
+            st.ans_states[lane] = node.next_state_base.to_u64() + ans_bits
+        }
+    } else {
+        let lo = meta.state_lowers[0]
+        let ob = meta.nodes[0].offset_bits
+        for i in 0..pre_n {
+            out[i] = lo
+            ob_list.push(ob)
+        }
+    }
+
+    for i in 0..pre_n {
+        let ob = ob_list[i].to_u64()
+        if ob > 0 {
+            let off = br.read_bits(buf, ob)?
+            out[i] = wrap_add_u64(out[i], off) & mask
+        }
+    }
+    move out
+}
+
+priv fn apply_delta_decode(
+    meta: LatentVarMeta,
+    mut st: VarPageState,
+    delta_lookbacks: [u64],
+    move latents: Vec<u64>,
+) -> Vec<u64> fails { blood_vortex.fb.ParseError } {
+    let n = latents.len()
+    let bits = meta.latent_bits
+    let mask = mask_for(bits)
+
+    match meta.delta_enc {
+        .NoOp => move latents,
+        .Consecutive { order } => {
+            for i in 0..n {
+                latents[i] = toggle_center(latents[i], bits)
+            }
+            // Iterate moments in reverse: order - 1 down to 0
+            let m_idx = order
+            while m_idx > 0 {
+                m_idx = m_idx - 1
+                let moment = st.delta_state[m_idx]
+                for i in 0..n {
+                    let tmp = latents[i]
+                    latents[i] = moment
+                    moment = wrap_add_u64(moment, tmp) & mask
+                }
+                st.delta_state[m_idx] = moment
+            }
+            move latents
+        }
+        .Lookback { window_n, state_n } => {
+            let lb_len = if n < delta_lookbacks.len() { n } else { delta_lookbacks.len() }
+            for i in 0..lb_len {
+                let lb = delta_lookbacks[i]
+                if lb == 0 || lb > window_n {
+                    fail blood_vortex.fb.ParseError.Invalid { msg: "pco delta lookback out of window bounds" }
+                }
+            }
+            let start_pos = st.window_pos
+            if start_pos + n > st.delta_state.len() {
+                for j in 0..window_n {
+                    st.delta_state[j] = st.delta_state[start_pos - window_n + j]
+                }
+                start_pos = window_n
+            }
+            for i in 0..lb_len {
+                let centered = toggle_center(latents[i], bits)
+                let lb = delta_lookbacks[i]
+                let prev = st.delta_state[start_pos + i - lb]
+                st.delta_state[start_pos + i] = wrap_add_u64(centered, prev) & mask
+            }
+            st.window_pos = start_pos + n
+            let out = Vec.with_capacity<u64>(n)
+            for i in 0..n {
+                out.push(st.delta_state[start_pos - state_n + i])
+            }
+            move out
+        }
+        .Conv1 { quantization, bias, weights } => {
+            if bits == 64 {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "pco conv1 invalid for 64-bit latents" }
+            }
+            let order = weights.len()
+            let res = Vec.with_capacity<u64>(order + n)
+            for i in 0..order {
+                res.push(st.delta_state[i])
+            }
+            for i in 0..n {
+                res.push(toggle_center(latents[i], bits))
+            }
+            for i in order..order + n {
+                let s = bias
+                for j in 0..order {
+                    s = s + weights[j] * res[i - order + j].to_i64()
+                }
+                let pred: u64 = if s > 0 { (s >> quantization.to_i64()).to_u64() & mask } else { 0 }
+                res[i] = wrap_add_u64(res[i], pred) & mask
+            }
+            let out = Vec.with_capacity<u64>(n)
+            for i in 0..n {
+                out.push(res[i])
+            }
+            for j in 0..order {
+                st.delta_state[j] = res[n + j]
+            }
+            move out
+        }
+    }
+}
+
+priv fn join_latents_to_raw(
+    mode: PcoMode,
+    ptype: blood_vortex.format.PType,
+    dtype_bits: u64,
+    primary: [u64],
+    secondary: [u64],
+    mut out_u64: Vec<u64>,
+    mut out_i64: Vec<i64>,
+    mut out_f64: Vec<f64>,
+) fails { blood_vortex.fb.ParseError } {
+    let n = primary.len()
+    let mask = mask_for(dtype_bits)
+    let mid = mid_for(dtype_bits)
+    let is_f32 = match ptype { .F32 => true, _ => false }
+    let is_f64 = match ptype { .F64 => true, _ => false }
+    let is_signed = match ptype { .I8 | .I16 | .I32 | .I64 => true, _ => false }
+
+    match mode {
+        .Classic => {
+            if is_f32 {
+                for i in 0..n { out_f64.push(f32_from_latent_ordered(primary[i]).to_f64()) }
+            } else if is_f64 {
+                for i in 0..n { out_f64.push(f64_from_latent_ordered(primary[i])) }
+            } else if is_signed {
+                for i in 0..n { out_i64.push(signed_from_latent(primary[i], dtype_bits)) }
+            } else {
+                for i in 0..n { out_u64.push(primary[i] & mask) }
+            }
+        }
+        .Dict { dict } => {
+            let dlen = dict.len()
+            if is_f32 {
+                for i in 0..n {
+                    let idx = primary[i]
+                    if idx >= dlen { fail blood_vortex.fb.ParseError.Invalid { msg: "pco dict index out of bounds" } }
+                    out_f64.push(f32_from_latent_ordered(dict[idx]).to_f64())
+                }
+            } else if is_f64 {
+                for i in 0..n {
+                    let idx = primary[i]
+                    if idx >= dlen { fail blood_vortex.fb.ParseError.Invalid { msg: "pco dict index out of bounds" } }
+                    out_f64.push(f64_from_latent_ordered(dict[idx]))
+                }
+            } else if is_signed {
+                for i in 0..n {
+                    let idx = primary[i]
+                    if idx >= dlen { fail blood_vortex.fb.ParseError.Invalid { msg: "pco dict index out of bounds" } }
+                    out_i64.push(signed_from_latent(dict[idx], dtype_bits))
+                }
+            } else {
+                for i in 0..n {
+                    let idx = primary[i]
+                    if idx >= dlen { fail blood_vortex.fb.ParseError.Invalid { msg: "pco dict index out of bounds" } }
+                    out_u64.push(dict[idx] & mask)
+                }
+            }
+        }
+        .IntMult { base } => {
+            if is_signed {
+                for i in 0..n {
+                    let l = wrap_add_u64(wrap_mul_u64(primary[i], base), secondary[i]) & mask
+                    out_i64.push(signed_from_latent(l, dtype_bits))
+                }
+            } else {
+                for i in 0..n {
+                    let l = wrap_add_u64(wrap_mul_u64(primary[i], base), secondary[i]) & mask
+                    out_u64.push(l)
+                }
+            }
+        }
+        .FloatMult { base_latent } => {
+            if is_f32 {
+                let base = f32_from_latent_ordered(base_latent)
+                for i in 0..n {
+                    let unadj = int_float_from_latent_f32(primary[i]) * base
+                    let ulp_l = (wrap_add_u64(f32_to_latent_ordered(unadj), secondary[i]) ^ mid) & mask
+                    out_f64.push(f32_from_latent_ordered(ulp_l).to_f64())
+                }
+            } else if is_f64 {
+                let base = f64_from_latent_ordered(base_latent)
+                for i in 0..n {
+                    let unadj = int_float_from_latent_f64(primary[i]) * base
+                    let ulp_l = wrap_add_u64(f64_to_latent_ordered(unadj), secondary[i]) ^ mid
+                    out_f64.push(f64_from_latent_ordered(ulp_l))
+                }
+            } else {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "pco FloatMult on non-float ptype" }
+            }
+        }
+        .FloatQuant { k } => {
+            let sign_cutoff = mid >> k
+            let high_mask = (~((1u64 << k) - 1)) & mask
+            if is_f32 {
+                for i in 0..n {
+                    let y = primary[i]
+                    let m = secondary[i]
+                    let flip = if y < sign_cutoff { high_mask } else { mid }
+                    let bits = ((y << k) ^ m ^ flip) & mask
+                    out_f64.push(std.f32.from_bits(bits.to_u32()).to_f64())
+                }
+            } else if is_f64 {
+                for i in 0..n {
+                    let y = primary[i]
+                    let m = secondary[i]
+                    let flip = if y < sign_cutoff { high_mask } else { mid }
+                    let bits = (y << k) ^ m ^ flip
+                    out_f64.push(std.f64.from_bits(bits))
+                }
+            } else {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "pco FloatQuant on non-float ptype" }
+            }
+        }
+    }
+}
+
+priv fn decode_page(
+    page_buf: [u8],
+    meta: ChunkMeta,
+    ptype: blood_vortex.format.PType,
+    dtype_bits: u64,
+    n_values: u64,
+    mut out_u64: Vec<u64>,
+    mut out_i64: Vec<i64>,
+    mut out_f64: Vec<f64>,
+) fails { blood_vortex.fb.ParseError } {
+    if n_values == 0 {
+        return
+    }
+    let br = BitReader.new()
+
+    let empty_state = VarPageState { ans_states: [], delta_state: [], window_pos: 0 }
+    let delta_state = match meta.delta_var {
+        .Some(dv) => init_var_page_state(mut br, page_buf, dv)?,
+        .None => empty_state.clone(),
+    }
+    let primary_state = init_var_page_state(mut br, page_buf, meta.primary_var)?
+    let secondary_state = match meta.secondary_var {
+        .Some(sv) => init_var_page_state(mut br, page_buf, sv)?,
+        .None => move empty_state,
+    }
+    br.align_byte(page_buf)?
+
+    let primary_state_n = var_delta_state_n(meta.primary_var.delta_enc)
+    let secondary_state_n: u64 = match meta.secondary_var {
+        .Some(sv) => var_delta_state_n(sv.delta_enc),
+        .None => 0,
+    }
+
+    let n_remaining = n_values
+    while n_remaining > 0 {
+        let batch_n = if n_remaining < 256 { n_remaining } else { 256 }
+
+        // 1. Delta latent var (for Lookback)
+        let delta_batch: Vec<u64> = match meta.delta_var {
+            .Some(dv) => {
+                let pre_rem = if n_remaining > primary_state_n { n_remaining - primary_state_n } else { 0 }
+                let lim = if pre_rem < batch_n { pre_rem } else { batch_n }
+                read_batch_pre_delta(mut br, page_buf, dv, mut delta_state, lim, lim)?
+            }
+            .None => [],
+        }
+
+        // 2. Primary latent var
+        let p_pre_rem = if n_remaining > primary_state_n { n_remaining - primary_state_n } else { 0 }
+        let p_pre_n = if p_pre_rem < batch_n { p_pre_rem } else { batch_n }
+        let p_raw = read_batch_pre_delta(mut br, page_buf, meta.primary_var, mut primary_state, p_pre_n, batch_n)?
+        let p_dec = apply_delta_decode(meta.primary_var, mut primary_state, delta_batch, move p_raw)?
+
+        // 3. Secondary latent var (if mode has one)
+        let s_dec: Vec<u64> = match meta.secondary_var {
+            .Some(sv) => {
+                let s_pre_rem = if n_remaining > secondary_state_n { n_remaining - secondary_state_n } else { 0 }
+                let s_pre_n = if s_pre_rem < batch_n { s_pre_rem } else { batch_n }
+                let s_raw = read_batch_pre_delta(mut br, page_buf, sv, mut secondary_state, s_pre_n, batch_n)?
+                apply_delta_decode(sv, mut secondary_state, delta_batch, move s_raw)?
+            }
+            .None => [],
+        }
+
+        join_latents_to_raw(
+            meta.mode, ptype, dtype_bits, p_dec, s_dec,
+            mut out_u64, mut out_i64, mut out_f64,
+        )?
+        n_remaining = n_remaining - batch_n
+    }
+}
+
+// ============================================================================
+// Vortex PcoArray metadata & entry point
+// ============================================================================
+
+priv struct PcoChunkPlan {
+    pub page_n_values: Vec<u64>
+}
+
+priv fn parse_pco_chunk_info(buf: [u8]) -> PcoChunkPlan fails { blood_vortex.fb.ParseError } {
+    let c = blood_vortex.fb.ProtoCursor.new()
+    let pages: Vec<u64> = []
+    loop {
+        match c.next_tag(buf)? {
+            .None => break PcoChunkPlan { page_n_values: move pages },
+            .Some((1, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(buf)?
+                let sub = buf[s..e]
+                let pc = blood_vortex.fb.ProtoCursor.new()
+                let nv: u64 = 0
+                loop {
+                    match pc.next_tag(sub)? {
+                        .None => break,
+                        .Some((1, 0)) => { nv = pc.read_varint(sub)? }
+                        .Some((_, w)) => pc.skip_field(sub, w)?
+                    }
+                }
+                pages.push(nv)
+            }
+            .Some((_, w)) => c.skip_field(buf, w)?
+        }
+    }
+}
+
+/// Decodes a `vortex.pco` ArrayNode for any supported primitive numeric PType.
+pub fn decode_pco(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    ptype: blood_vortex.format.PType,
+    len: u64,
+) -> blood_vortex.decode.ColumnData fails { blood_vortex.fb.ParseError } {
+    match ptype {
+        .F16 => fail blood_vortex.fb.ParseError.Unsupported { msg: "vortex.pco f16 not yet supported" },
+        _ => {}
+    }
+    let dtype_bits = ptype.byte_width() * 8
+
+    let header: Vec<u8> = []
+    let chunks: Vec<PcoChunkPlan> = []
+    let c = blood_vortex.fb.ProtoCursor.new()
+    loop {
+        match c.next_tag(node.metadata)? {
+            .None => break,
+            .Some((1, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(node.metadata)?
+                for i in s..e { header.push(node.metadata[i]) }
+            }
+            .Some((2, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(node.metadata)?
+                chunks.push(parse_pco_chunk_info(node.metadata[s..e])?)
+            }
+            .Some((_, w)) => c.skip_field(node.metadata, w)?
+        }
+    }
+
+    if header.is_empty() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.pco missing header" }
+    }
+    let major_ver = header[0]
+    if major_ver > 4 {
+        fail blood_vortex.fb.ParseError.Unsupported { msg: "unsupported pco major version: ${major_ver}" }
+    }
+
+    let valid: Vec<bool> = if !node.children.is_empty() {
+        blood_vortex.decode.decode_validity_child(seg, arr, node.children[0], len)?
+    } else {
+        []
+    }
+
+    let n_chunks = chunks.len()
+    let total_pages: u64 = 0
+    for ch in chunks {
+        total_pages = total_pages + ch.page_n_values.len()
+    }
+    if node.buffer_indices.len() < n_chunks + total_pages {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.pco missing chunk_meta/page buffers" }
+    }
+
+    let valid_u64: Vec<u64> = []
+    let valid_i64: Vec<i64> = []
+    let valid_f64: Vec<f64> = []
+
+    let page_buf_idx = n_chunks
+    for ci in 0..n_chunks {
+        let cm_r = blood_vortex.decode.get_buf_range(arr, node, ci)?
+        let cm_buf = seg[cm_r.start..cm_r.start + cm_r.len]
+        let chunk_meta = parse_chunk_meta(cm_buf, major_ver, dtype_bits)?
+        for pi in 0..chunks[ci].page_n_values.len() {
+            let p_r = blood_vortex.decode.get_buf_range(arr, node, page_buf_idx)?
+            let p_buf = seg[p_r.start..p_r.start + p_r.len]
+            decode_page(
+                p_buf, chunk_meta, ptype, dtype_bits, chunks[ci].page_n_values[pi],
+                mut valid_u64, mut valid_i64, mut valid_f64,
+            )?
+            page_buf_idx = page_buf_idx + 1
+        }
+    }
+
+    // Scatter valid values into nullable output if validity mask is present
+    match ptype {
+        .F32 | .F64 => {
+            if valid.is_empty() {
+                if valid_f64.len() != len {
+                    fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.pco decoded float row count mismatch" }
+                }
+                return blood_vortex.decode.ColumnData.Float64 { values: move valid_f64, valid: [] }
+            }
+            if valid.len() != len {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.pco validity length mismatch" }
+            }
+            let out = Vec.with_capacity<f64>(len)
+            let vi: u64 = 0
+            for i in 0..len {
+                if valid[i] {
+                    if vi >= valid_f64.len() {
+                        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.pco missing valid float values" }
+                    }
+                    out.push(valid_f64[vi])
+                    vi = vi + 1
+                } else {
+                    out.push(0.0)
+                }
+            }
+            blood_vortex.decode.ColumnData.Float64 { values: move out, valid: move valid }
+        }
+        .I8 | .I16 | .I32 | .I64 => {
+            if valid.is_empty() {
+                if valid_i64.len() != len {
+                    fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.pco decoded i64 row count mismatch" }
+                }
+                return blood_vortex.decode.ColumnData.Int64 { values: move valid_i64, valid: [] }
+            }
+            if valid.len() != len {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.pco validity length mismatch" }
+            }
+            let out = Vec.with_capacity<i64>(len)
+            let vi: u64 = 0
+            for i in 0..len {
+                if valid[i] {
+                    if vi >= valid_i64.len() {
+                        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.pco missing valid i64 values" }
+                    }
+                    out.push(valid_i64[vi])
+                    vi = vi + 1
+                } else {
+                    out.push(0)
+                }
+            }
+            blood_vortex.decode.ColumnData.Int64 { values: move out, valid: move valid }
+        }
+        _ => {
+            if valid.is_empty() {
+                if valid_u64.len() != len {
+                    fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.pco decoded u64 row count mismatch" }
+                }
+                return blood_vortex.decode.ColumnData.UInt64 { values: move valid_u64, valid: [] }
+            }
+            if valid.len() != len {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.pco validity length mismatch" }
+            }
+            let out = Vec.with_capacity<u64>(len)
+            let vi: u64 = 0
+            for i in 0..len {
+                if valid[i] {
+                    if vi >= valid_u64.len() {
+                        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.pco missing valid u64 values" }
+                    }
+                    out.push(valid_u64[vi])
+                    vi = vi + 1
+                } else {
+                    out.push(0)
+                }
+            }
+            blood_vortex.decode.ColumnData.UInt64 { values: move out, valid: move valid }
+        }
+    }
+}
+
+test "pco ordered float & int_float bijections" {
+    assert f32_to_latent_ordered(-1.0f32) < f32_to_latent_ordered(0.0f32)
+    assert f32_to_latent_ordered(0.0f32) < f32_to_latent_ordered(1.0f32)
+    assert f32_from_latent_ordered(f32_to_latent_ordered(-3.5f32)) == -3.5f32
+    assert f64_from_latent_ordered(f64_to_latent_ordered(-42.125)) == -42.125
+    assert f64_to_latent_ordered(-100.0) < f64_to_latent_ordered(-0.5)
+    assert f64_to_latent_ordered(-0.5) < f64_to_latent_ordered(0.5)
+    assert int_float_from_latent_f64(0x8000_0000_0000_0000 + 7) == 7.0
+    assert int_float_from_latent_f64(0x8000_0000_0000_0000 - 1 - 7) == -7.0
+    assert signed_from_latent(0, 32) == -2147483648
+    assert signed_from_latent(0x8000_0000, 32) == 0
+    assert signed_from_latent(0x8000_0001, 32) == 1
+}

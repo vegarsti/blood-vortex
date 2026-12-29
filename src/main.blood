@@ -592,6 +592,83 @@ pub fn vb_plan_col_chunks(
     }
 }
 
+@export("vb_plan_col_zones")
+pub fn vb_plan_col_zones(
+    tail: [u8],
+    file_len: u64,
+    col_idx: u32,
+    mut out_json: [u8],
+) -> i32 {
+    try {
+        let meta = blood_vortex.format.parse_vortex_meta_from_tail(tail, file_len)?
+        let blood_vortex.format.DType.Struct { dtypes, .. } = meta.dtype else {
+            return -1
+        }
+        let idx = col_idx.to_u64()
+        if idx >= dtypes.len() || idx >= meta.layout.children.len() {
+            return -1
+        }
+        let plans = blood_vortex.zones.plan_column_zone_maps(meta.layout.children[idx], dtypes[idx])?
+        let json = blood_vortex.zones.zone_plans_to_json(meta.footer, plans)?
+        copy_to_out(json.view_of(), mut out_json)
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
+@export("vb_decode_zone_map")
+pub fn vb_decode_zone_map(
+    tail: [u8],
+    file_len: u64,
+    col_idx: u32,
+    zone_map_idx: u32,
+    seg: [u8],
+    zone_offset: u64,
+    zone_rows: u64,
+    mut out_json: [u8],
+) -> i32 {
+    try {
+        let meta = blood_vortex.format.parse_vortex_meta_from_tail(tail, file_len)?
+        let blood_vortex.format.DType.Struct { names, dtypes, .. } = meta.dtype else {
+            return -1
+        }
+        let idx = col_idx.to_u64()
+        if idx >= names.len() || idx >= dtypes.len() || idx >= meta.layout.children.len() {
+            return -1
+        }
+        let plans = blood_vortex.zones.plan_column_zone_maps(meta.layout.children[idx], dtypes[idx])?
+        let target_zm = zone_map_idx.to_u64()
+        let found_idx: Option<u64> = .None
+        for i in 0..plans.len() {
+            if plans[i].zone_map_idx == target_zm {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(fi) = found_idx else {
+            return -1
+        }
+        let tbl = blood_vortex.zones.decode_zone_map_segment(
+            seg,
+            meta.footer.array_specs,
+            idx,
+            names[idx],
+            dtypes[idx],
+            plans[fi],
+            zone_offset,
+            zone_rows,
+        )?
+        let json = blood_vortex.zones.zone_table_to_json(tbl)
+        copy_to_out(json.view_of(), mut out_json)
+    } catch {
+        blood_vortex.fb.ParseError.Truncated { .. }
+        | blood_vortex.fb.ParseError.Invalid { .. }
+        | blood_vortex.fb.ParseError.Unsupported { .. } => -1
+    }
+}
+
 @export("vb_inspect_tail")
 pub fn vb_inspect_tail(tail: [u8], file_len: u64, mut out: [u8]) -> i32 {
     try {

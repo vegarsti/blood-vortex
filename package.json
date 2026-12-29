@@ -24,9 +24,13 @@
     "build:wasm": "mkdir -p dist && blood build blood_vortex --release --target wasm32-unknown-unknown --emit cdylib -o dist/blood-vortex.wasm",
     "build:js": "tsc -p tsconfig.json",
     "build": "npm run build:wasm && npm run build:js",
-    "test": "blood check && blood lint && blood test"
+    "test": "blood check && blood lint && blood test",
+    "test:js": "node --test test/*.test.mjs"
   },
   "devDependencies": {
     "typescript": "^5.8.0"
-  }
+  },
+  "main": "./dist/blood-vortex.js",
+  "types": "./dist/blood-vortex.d.ts",
+  "sideEffects": false
 }

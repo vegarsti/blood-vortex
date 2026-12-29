@@ -39,6 +39,7 @@ jobs:
           blood test
           npm install
           npm run build
+          npm run test:js
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

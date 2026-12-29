@@ -330,6 +330,22 @@ pub enum ScalarVal {
     F64(f64)
     Str(str)
     Bytes(Vec<u8>)
+    List(Vec<ScalarVal>)
+}
+
+priv fn decode_list_value(buf: [u8]) -> Vec<ScalarVal> fails { ParseError } {
+    let c = ProtoCursor.new()
+    let items: Vec<ScalarVal> = []
+    loop {
+        match c.next_tag(buf)? {
+            .None => break move items,
+            .Some((1, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(buf)?
+                items.push(decode_scalar_value(buf[s..e])?)
+            }
+            .Some((_, wire)) => c.skip_field(buf, wire)?
+        }
+    }
 }
 
 /// Decodes a `vortex.scalar.ScalarValue` protobuf message.
@@ -383,6 +399,10 @@ pub fn decode_scalar_value(buf: [u8]) -> ScalarVal fails { ParseError } {
                             out.push(buf[i])
                         }
                         val = ScalarVal.Bytes(move out)
+                    }
+                    9 => {
+                        let (s, e) = c.read_bytes_slice_range(buf)?
+                        val = ScalarVal.List(decode_list_value(buf[s..e])?)
                     }
                     _ => c.skip_field(buf, wire)?
                 }

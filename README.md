@@ -1,13 +1,13 @@
 # blood-vortex
 
-A standalone, zero-dependency [Vortex](https://vortex.dev/) v1 columnar file reader and streaming writer written in [Blood](https://blood-lang.org/), compiling to native code and a freestanding **~120 KB gzipped** `wasm32-unknown-unknown` module with zero host imports.
+A standalone, zero-dependency [Vortex](https://vortex.dev/) v1 columnar file reader and streaming writer written in [Blood](https://blood-lang.org/), compiling to native code and a freestanding **~166 KB gzipped** `wasm32-unknown-unknown` module with zero host imports.
 
 > **Experimental:** [Blood](https://github.com/anomalyco/blood) is early pre-alpha (`v0.0.25`) and this is an experimental port. Expect rough edges and breaking changes.
 
 ## Why?
 
-- **Tiny browser/edge WASM bundle:** Compiles to ~337 KB raw (~120 KB gzipped) with SIMD128 enabled and full Zstd + trained-dictionary decompression via Blood's `std.compress.zstd`.
-- **Sans-I/O Range API:** Designed for lazy HTTP Range reads against object storage (S3/R2) without loading multi-hundred-MB `.vortex` files into memory. Includes a TypeScript wrapper (`js/blood-vortex.ts`) with ETag pinning (`If-Match`) and byte-range coalescing (`CoalescingRangeReader`).
+- **Tiny browser/edge WASM bundle:** Compiles to ~482 KB raw (~166 KB gzipped) with SIMD128 enabled, full Zstd + trained-dictionary decompression via Blood's `std.compress.zstd`, and pure-Blood Pcodec (`vortex.pco`) decompression for `VortexWriteOptions.compact()` files.
+- **Sans-I/O Range API + `zones_0` predicate pushdown:** Designed for lazy HTTP Range reads against object storage (S3/R2) without loading multi-hundred-MB `.vortex` files into memory. Includes zone-map pruning (`vortex.zoned`, `vortex.zoned.v2`, `vortex.stats`), ETag pinning (`If-Match`), and byte-range coalescing (`CoalescingRangeReader`).
 - **Zero external dependencies:** Hand-written zero-copy FlatBuffers reader/builder and minimal Protobuf wire codec in Blood.
 
 ---
@@ -32,39 +32,46 @@ A standalone, zero-dependency [Vortex](https://vortex.dev/) v1 columnar file rea
 - [x] `Extension` (`vortex.timestamp` with nanosecond/microsecond/millisecond/second time units)
 - [ ] `f16`, `Decimal`, `List`, `FixedSizeList`, `FixedSizeBinary`, `Map`, `Union`, `Variant`
 
-### Layouts (`src/decode.blood`, `src/main.blood`)
+### Layouts & Zone-Map Pruning (`src/decode.blood`, `src/zones.blood`, `src/main.blood`)
 - [x] `vortex.struct`
 - [x] `vortex.flat`
-- [x] `vortex.zoned` / `vortex.zoned.v2` / `vortex.stats` (reads `data` child; zone-map pruning not yet wired into planner)
-- [x] `vortex.dict` (layout-level dictionary with chunked codes)
+- [x] `vortex.zoned` / `vortex.zoned.v2` / `vortex.stats` (reads `data` child **and** decodes `zones_0` / `zones_i` statistics tables — `vortex.min`, `vortex.max`, `vortex.bounded_min`, `vortex.bounded_max { bound, unknown }`, `vortex.null_count`, `vortex.nan_count`, legacy `min_is_truncated` / `max_is_truncated` — for sound multi-column predicate pushdown)
+- [x] `vortex.dict` (layout-level dictionary with chunked codes & sub-range slicing)
 - [x] `vortex.chunked`
 
-### Array encodings (`src/decode.blood`)
+### Array encodings (`src/decode.blood`, `src/pco.blood`)
 | Encoding | Status | Notes |
 | --- | --- | --- |
 | `vortex.primitive` | Ported | All integer & `f32`/`f64` PTypes + validity child |
 | `vortex.bool` | Ported | Bit-packed + `BoolMetadata.offset` + validity child |
+| `vortex.bytebool` | Ported | 1-byte-per-bool + validity child |
+| `vortex.null` | Ported | All-null array |
+| `vortex.varbin` | Ported | Offsets child + bytes buffer + validity child |
 | `vortex.varbinview` | Ported | 16-byte Arrow views (inline ≤12B + out-of-line data buffers) |
 | `vortex.fsst` | Ported | Current 3-buffer format (symbol table + `0xFF` escape) |
 | `vortex.onpair` | Ported | Dictionary bytes + offsets + codes + row offsets |
 | `vortex.zstd` | Ported | Multi-frame UTF-8/binary + trained dictionaries (`std.compress.zstd`) |
+| `vortex.zstd_buffers` | Ported | Buffer-level Zstd wrapper + lifted validity child |
 | `vortex.dict` | Ported | Array-level dictionary gather + combined validity |
+| `vortex.chunked` | Ported | Array-level chunked concatenation |
 | `vortex.shared` | Ported | Transparent wrapper |
-| `vortex.constant` | Ported | Protobuf `ScalarValue` + O(`slice_len`) fast path for huge constant segments |
+| `vortex.constant` | Ported | Protobuf `ScalarValue` (including `ListValue` structs) + O(`slice_len`) fast path |
 | `vortex.sequence` | Ported | `base + i * multiplier` |
 | `vortex.runend` | Ported | Run-end decoding with `offset` slicing |
 | `vortex.sparse` | Ported | Fill value + `PatchesMetadata` overrides |
 | `vortex.masked` | Ported | Child array + validity mask intersection |
 | `vortex.ext` / `vortex.timestamp` | Ported | Unwraps storage dtype |
 | `vortex.datetimeparts` | Ported | `days`, `seconds`, `subseconds` reconstruction |
-| `fastlanes.bitpacked` (v1 & v2) | Ported | 1024-element FastLanes transpose (`u8`/`u16`/`u32`/`u64`) + patches (v1) |
+| `vortex.zigzag` | Ported | Signed integer zigzag decoding (`i8`/`i16`/`i32`/`i64`) |
+| `fastlanes.bitpacked` (v1 & v2) | Ported | 1024-element FastLanes transpose (`u8`/`u16`/`u32`/`u64`) + patches (v1 & v2) |
 | `fastlanes.for` (v1 & v2) | Ported | Global & per-chunk Frame-of-Reference |
-| `vortex.alp` | Ported | Adaptive Lossless Floating-Point (`f32`/`f64`) |
+| `fastlanes.delta` | Ported | FastLanes per-lane delta + untranspose + offset + validity |
+| `fastlanes.rle` | Ported | FastLanes 1024-element chunked RLE + offset + validity |
+| `vortex.alp` | Ported | Adaptive Lossless Floating-Point (`f32`/`f64`) + exception patches |
 | `vortex.alprd` | Ported | ALP Real-Double + packed repeated dict + exception patches |
-| `vortex.pco` | Not yet | Pcodec numerical entropy coding (used by `compact()` mode) |
-| `fastlanes.delta` | Not yet | Delta encoding |
-| `vortex.zstd_buffers` | Not yet | Buffer-level Zstd wrapper |
-| LZ4-compressed `Buffer` | Not yet | `Compression::LZ4` in `array.fbs` |
+| `vortex.pco` | Ported | Pure-Blood Pcodec (`v0..v4.1`, `Classic`/`IntMult`/`FloatMult`/`FloatQuant`/`Dict`, `NoOp`/`Consecutive`/`Lookback`/`Conv1`) |
+| `vortex.struct` | Ported | Struct array decoding with optional validity child (used in `zones` segments) |
+| LZ4-compressed `Buffer` | Not yet | Reserved `Compression::LZ4` enum in `array.fbs` |
 
 ### Streaming writer (`src/writer.blood`)
 - [x] Spec-compliant Vortex v1 file writer (`VortexWriter.new` → `write_chunk` or zero-copy packed column writers `write_col_*` + `commit_chunk` → `finish`)
@@ -73,8 +80,9 @@ A standalone, zero-dependency [Vortex](https://vortex.dev/) v1 columnar file rea
 - [ ] FSST / ALP writer encoders and `zones_0` statistics emission
 
 ### WebAssembly & TypeScript sans-I/O Range API (`src/main.blood`, `js/blood-vortex.ts`)
-- [x] Exports: `vb_version`, `vb_inspect`, `vb_inspect_tail`, `vb_read_json`, `vb_read_col_i64`, `vb_read_col_i64_valid`, `vb_read_col_f64`, `vb_read_col_dict_str`, `vb_projection_bytes`, `vb_decode_projection`, `vb_plan_col_chunks`, `vb_decode_flat_i64_valid`, `vb_decode_flat_bool_valid`, `vb_decode_flat_dict_str`, `vb_decode_flat_str_raw`, `vb_decode_dict_codes_u32`
-- [x] Slice-aware flat decoders (`slice_start`, `slice_len`) so reading a small row range from a 20M-row `vortex.constant` segment stays O(`slice_len`)
+- [x] Exports: `vb_version`, `vb_inspect`, `vb_inspect_tail`, `vb_read_json`, `vb_read_col_i64`, `vb_read_col_i64_valid`, `vb_read_col_f64`, `vb_read_col_dict_str`, `vb_projection_bytes`, `vb_decode_projection`, `vb_plan_col_chunks`, `vb_plan_col_zones`, `vb_decode_zone_map`, `vb_decode_flat_i64_valid`, `vb_decode_flat_bool_valid`, `vb_decode_flat_dict_str`, `vb_decode_flat_str_raw`, `vb_decode_dict_codes_u32`
+- [x] Sans-I/O `zones_0` predicate pushdown: `planColumnZones`, `readColumnZoneMaps`, `readColumnsZoneMaps` (tail-hit short-circuit + single coalesced Range GET), `pruneRowRanges` (UTF-8 byte-order string bounds, exact 64-bit `BigInt` bounds, NaN/null/`maxUnknown`-safe), and multi-range column readers (`readI64ColumnRanges`, `readBoolColumnRanges`, `readDictStrColumnRanges`)
+- [x] Slice-aware flat & dict decoders (`slice_start`, `slice_len`) so reading a small row range from a 20M-row `vortex.constant` or `vortex.dict` segment stays tightly bounded
 - [x] `BloodVortexRuntime`: checked WASM allocation lifecycle + bounded output-buffer growth on `-2`
 - [x] `openHttpVortexRangeReader`: suffix Range GET (compatible with SigV4 GET-only presigned URLs), strict HTTP 206 + `Content-Range` + `ETag`/`If-Match` pinning
 - [x] `CoalescingRangeReader`: merges nearby byte ranges (default 256 KiB gap, 4 MiB max span) with bounded LRU/FIFO span cache (default 32 MiB)
@@ -113,7 +121,14 @@ const { reader: rawReader, tail } = await openHttpVortexRangeReader(signedVortex
 const reader = new CoalescingRangeReader(rawReader);
 
 const meta = runtime.inspectTail(tail, reader.byteLength);
-const chunks = await runtime.readI64ColumnRange(reader, tail, 0, 0, 1000);
+const ranges = await runtime.pruneRowRanges(reader, tail, meta, {
+  op: "and",
+  predicates: [
+    { op: "eq", column: "row_kind", value: "request_hour" },
+    { op: "gte", column: "bucket_start", value: 1700000000000n },
+  ],
+});
+const chunks = await runtime.readI64ColumnRanges(reader, tail, 0, ranges);
 ```
 
 ## Native Blood usage

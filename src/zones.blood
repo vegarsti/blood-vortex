@@ -1,0 +1,1880 @@
+namespace blood_vortex.zones
+
+// ============================================================================
+// RowRange interval algebra (sorted, disjoint, coalesced [start, end) ranges)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct RowRange {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn sort_ranges(mut ranges: Vec<RowRange>) {
+    let n = ranges.len()
+    if n <= 1 {
+        return
+    }
+    // Bottom-up merge sort: O(n log n) worst-case, iterative (no stack recursion)
+    let aux = Vec.filled<RowRange>(n, RowRange { start: 0, end: 0 })
+    let width: u64 = 1
+    while width < n {
+        let i: u64 = 0
+        while i < n {
+            let left = i
+            let mid = if i + width < n { i + width } else { n }
+            let right = if i + 2 * width < n { i + 2 * width } else { n }
+            let l = left
+            let r = mid
+            let k = left
+            while l < mid && r < right {
+                let a = ranges[l]
+                let b = ranges[r]
+                if a.start < b.start || (a.start == b.start && a.end <= b.end) {
+                    aux[k] = a
+                    l = l + 1
+                } else {
+                    aux[k] = b
+                    r = r + 1
+                }
+                k = k + 1
+            }
+            while l < mid {
+                aux[k] = ranges[l]
+                l = l + 1
+                k = k + 1
+            }
+            while r < right {
+                aux[k] = ranges[r]
+                r = r + 1
+                k = k + 1
+            }
+            for p in left..right {
+                ranges[p] = aux[p]
+            }
+            i = i + 2 * width
+        }
+        width = width * 2
+    }
+}
+
+pub fn normalize_ranges(ranges: [RowRange]) -> Vec<RowRange> {
+    let filtered: Vec<RowRange> = []
+    for r in ranges {
+        if r.start < r.end {
+            filtered.push(r)
+        }
+    }
+    if filtered.is_empty() {
+        return []
+    }
+    sort_ranges(mut filtered)
+    let out: Vec<RowRange> = []
+    let cur = filtered[0]
+    for i in 1..filtered.len() {
+        let nxt = filtered[i]
+        if nxt.start <= cur.end {
+            if nxt.end > cur.end {
+                cur = RowRange { start: cur.start, end: nxt.end }
+            }
+        } else {
+            out.push(cur)
+            cur = nxt
+        }
+    }
+    out.push(cur)
+    move out
+}
+
+pub fn intersect_ranges(a: [RowRange], b: [RowRange]) -> Vec<RowRange> {
+    let na = normalize_ranges(a)
+    let nb = normalize_ranges(b)
+    let out: Vec<RowRange> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < na.len() && j < nb.len() {
+        let ra = na[i]
+        let rb = nb[j]
+        let lo = if ra.start > rb.start { ra.start } else { rb.start }
+        let hi = if ra.end < rb.end { ra.end } else { rb.end }
+        if lo < hi {
+            out.push(RowRange { start: lo, end: hi })
+        }
+        if ra.end < rb.end {
+            i = i + 1
+        } else {
+            j = j + 1
+        }
+    }
+    move out
+}
+
+pub fn union_ranges(a: [RowRange], b: [RowRange]) -> Vec<RowRange> {
+    let combined = Vec.with_capacity<RowRange>(a.len() + b.len())
+    for r in a { combined.push(r) }
+    for r in b { combined.push(r) }
+    normalize_ranges(combined)
+}
+
+// ============================================================================
+// Zone-map metadata & schema parsing (vortex.zoned, vortex.zoned.v2, vortex.stats)
+// ============================================================================
+
+pub enum ZoneStatSpec {
+    Min { skip_nans: bool }
+    Max { skip_nans: bool }
+    BoundedMin { max_bytes: u64 }
+    BoundedMax { max_bytes: u64 }
+    NullCount
+    NaNCount
+    MinIsTruncated
+    MaxIsTruncated
+    IsConstant
+    IsSorted
+    IsStrictSorted
+    Other { id: str }
+}
+
+pub struct ZoneMapPlan {
+    pub zone_map_idx: u64
+    pub encoding: str
+    pub zone_len: u64
+    pub row_count: u64
+    pub zone_count: u64
+    pub logical_stats: bool
+    pub stats: Vec<ZoneStatSpec>
+    pub zones_layout: blood_vortex.format.Layout
+}
+
+priv fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0 {
+        return 0
+    }
+    (a - 1) / b + 1
+}
+
+priv fn unwrap_ext_dtype(dtype: blood_vortex.format.DType) -> blood_vortex.format.DType {
+    match dtype {
+        .Extension { storage, .. } if !storage.is_empty() => storage[0].clone(),
+        _ => dtype.clone(),
+    }
+}
+
+priv fn is_null_dtype(dtype: blood_vortex.format.DType) -> bool {
+    match unwrap_ext_dtype(dtype) {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn is_float_dtype(dtype: blood_vortex.format.DType) -> bool {
+    match unwrap_ext_dtype(dtype) {
+        .Primitive { ptype: .F16 | .F32 | .F64, .. } => true,
+        _ => false,
+    }
+}
+
+priv fn supports_legacy_sum(dtype: blood_vortex.format.DType) -> bool {
+    match unwrap_ext_dtype(dtype) {
+        .Bool { .. } | .Primitive { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn supports_legacy_uncompressed_size(dtype: blood_vortex.format.DType) -> bool {
+    match unwrap_ext_dtype(dtype) {
+        .Null | .Bool { .. } | .Primitive { .. } | .Utf8 { .. } | .Binary { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn dtype_value_type(dtype: blood_vortex.format.DType) -> str {
+    match unwrap_ext_dtype(dtype) {
+        .Bool { .. } => "bool",
+        .Utf8 { .. } | .Binary { .. } => "str",
+        .Primitive { ptype: .F16 | .F32 | .F64, .. } => "f64",
+        .Primitive { ptype: .U8 | .U16 | .U32 | .U64, .. } => "u64",
+        .Primitive { ptype: .I8 | .I16 | .I32 | .I64, .. } => "i64",
+        _ => "unknown",
+    }
+}
+
+priv fn parse_numerical_opts_skip_nans(meta: [u8]) -> bool fails { blood_vortex.fb.ParseError } {
+    let c = blood_vortex.fb.ProtoCursor.new()
+    let skip_nans = false
+    loop {
+        match c.next_tag(meta)? {
+            .None => break skip_nans,
+            .Some((1, 0)) => {
+                skip_nans = c.read_varint(meta)? != 0
+            }
+            .Some((_, w)) => c.skip_field(meta, w)?
+        }
+    }
+}
+
+priv fn parse_aggregate_fn_proto(buf: [u8]) -> ZoneStatSpec fails { blood_vortex.fb.ParseError } {
+    let c = blood_vortex.fb.ProtoCursor.new()
+    let id = ""
+    let meta_start: u64 = 0
+    let meta_end: u64 = 0
+    let has_meta = false
+    loop {
+        match c.next_tag(buf)? {
+            .None => break,
+            .Some((1, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(buf)?
+                id = try {
+                    std.text.from_utf8_slice(buf[s..e])?
+                } catch {
+                    std.Malformed { .. } => fail blood_vortex.fb.ParseError.Invalid { msg: "invalid utf-8 aggregate id" }
+                }
+            }
+            .Some((2, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(buf)?
+                meta_start = s
+                meta_end = e
+                has_meta = true
+            }
+            .Some((_, w)) => c.skip_field(buf, w)?
+        }
+    }
+
+    if id == "vortex.min" {
+        let skip = if has_meta { parse_numerical_opts_skip_nans(buf[meta_start..meta_end])? } else { false }
+        return ZoneStatSpec.Min { skip_nans: skip }
+    }
+    if id == "vortex.max" {
+        let skip = if has_meta { parse_numerical_opts_skip_nans(buf[meta_start..meta_end])? } else { false }
+        return ZoneStatSpec.Max { skip_nans: skip }
+    }
+    if id == "vortex.bounded_min" {
+        let max_bytes: u64 = if has_meta && meta_end - meta_start == 8 {
+            blood_vortex.fb.read_u64_le(buf, meta_start)?
+        } else {
+            64
+        }
+        return ZoneStatSpec.BoundedMin { max_bytes }
+    }
+    if id == "vortex.bounded_max" {
+        let max_bytes: u64 = if has_meta && meta_end - meta_start == 8 {
+            blood_vortex.fb.read_u64_le(buf, meta_start)?
+        } else {
+            64
+        }
+        return ZoneStatSpec.BoundedMax { max_bytes }
+    }
+    if id == "vortex.null_count" {
+        return ZoneStatSpec.NullCount
+    }
+    if id == "vortex.nan_count" {
+        return ZoneStatSpec.NaNCount
+    }
+    ZoneStatSpec.Other { id: move id }
+}
+
+priv struct ParsedZoneMapMeta {
+    pub zone_len: u64
+    pub stats: Vec<ZoneStatSpec>
+}
+
+priv fn parse_zone_map_meta_proto(buf: [u8]) -> ParsedZoneMapMeta fails { blood_vortex.fb.ParseError } {
+    let c = blood_vortex.fb.ProtoCursor.new()
+    let zone_len: u64 = 0
+    let stats: Vec<ZoneStatSpec> = []
+    loop {
+        match c.next_tag(buf)? {
+            .None => break ParsedZoneMapMeta { zone_len, stats: move stats },
+            .Some((1, 0)) => {
+                zone_len = c.read_varint(buf)?
+            }
+            .Some((2, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(buf)?
+                stats.push(parse_aggregate_fn_proto(buf[s..e])?)
+            }
+            .Some((_, w)) => c.skip_field(buf, w)?
+        }
+    }
+}
+
+priv fn parse_v1_zoned_plan(
+    layout: blood_vortex.format.Layout,
+) -> Vec<ZoneMapPlan> fails { blood_vortex.fb.ParseError } {
+    if layout.children.len() < 2 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.zoned layout missing zones child" }
+    }
+    if layout.metadata.len() < 2 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.zoned metadata too short" }
+    }
+    let ver = layout.metadata[0]
+    if ver != 1 {
+        fail blood_vortex.fb.ParseError.Unsupported { msg: "unsupported vortex.zoned metadata version: ${ver}" }
+    }
+    let pbuf = layout.metadata[1..layout.metadata.len()]
+    let c = blood_vortex.fb.ProtoCursor.new()
+    let zone_len: u64 = 0
+    let stats: Vec<ZoneStatSpec> = []
+    let logical_stats = false
+    loop {
+        match c.next_tag(pbuf)? {
+            .None => break,
+            .Some((1, 0)) => { zone_len = c.read_varint(pbuf)? }
+            .Some((2, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(pbuf)?
+                stats.push(parse_aggregate_fn_proto(pbuf[s..e])?)
+            }
+            .Some((3, 0)) => { logical_stats = c.read_varint(pbuf)? != 0 }
+            .Some((_, w)) => c.skip_field(pbuf, w)?
+        }
+    }
+    if zone_len == 0 {
+        return []
+    }
+    let zlayout = layout.children[1].clone()
+    let expected = div_ceil_u64(layout.row_count, zone_len)
+    if zlayout.row_count != expected {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "zoned layout zone count mismatch" }
+    }
+    [
+        ZoneMapPlan {
+            zone_map_idx: 0,
+            encoding: "vortex.zoned",
+            zone_len,
+            row_count: layout.row_count,
+            zone_count: zlayout.row_count,
+            logical_stats,
+            stats: move stats,
+            zones_layout: move zlayout,
+        }
+    ]
+}
+
+priv fn parse_v2_zoned_plans(
+    layout: blood_vortex.format.Layout,
+) -> Vec<ZoneMapPlan> fails { blood_vortex.fb.ParseError } {
+    let pbuf = layout.metadata
+    let c = blood_vortex.fb.ProtoCursor.new()
+    let parsed_maps: Vec<ParsedZoneMapMeta> = []
+    let logical_stats = false
+    loop {
+        match c.next_tag(pbuf)? {
+            .None => break,
+            .Some((1, 2)) => {
+                let (s, e) = c.read_bytes_slice_range(pbuf)?
+                parsed_maps.push(parse_zone_map_meta_proto(pbuf[s..e])?)
+            }
+            .Some((2, 0)) => { logical_stats = c.read_varint(pbuf)? != 0 }
+            .Some((_, w)) => c.skip_field(pbuf, w)?
+        }
+    }
+    if layout.children.len() <= parsed_maps.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.zoned.v2 missing zones children" }
+    }
+    let out: Vec<ZoneMapPlan> = []
+    for i in 0..parsed_maps.len() {
+        let zm = parsed_maps[i]
+        if zm.zone_len == 0 {
+            continue
+        }
+        let zlayout = layout.children[i + 1].clone()
+        let expected = div_ceil_u64(layout.row_count, zm.zone_len)
+        if zlayout.row_count != expected {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.zoned.v2 zone count mismatch" }
+        }
+        out.push(ZoneMapPlan {
+            zone_map_idx: i,
+            encoding: "vortex.zoned.v2",
+            zone_len: zm.zone_len,
+            row_count: layout.row_count,
+            zone_count: zlayout.row_count,
+            logical_stats,
+            stats: zm.stats.clone(),
+            zones_layout: move zlayout,
+        })
+    }
+    move out
+}
+
+priv fn parse_legacy_stats_plan(
+    layout: blood_vortex.format.Layout,
+    dtype: blood_vortex.format.DType,
+) -> Vec<ZoneMapPlan> fails { blood_vortex.fb.ParseError } {
+    if layout.children.len() < 2 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.stats layout missing zones child" }
+    }
+    if layout.metadata.len() < 4 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.stats metadata too short" }
+    }
+    let zone_len = blood_vortex.fb.read_u32_le(layout.metadata, 0)?.to_u64()
+    if zone_len == 0 {
+        // Backcompat: older files may encode zone_len == 0 to disable pruning.
+        return []
+    }
+    let bitset = layout.metadata[4..layout.metadata.len()]
+    let stats: Vec<ZoneStatSpec> = []
+    let null_dt = is_null_dtype(dtype)
+    for bit_idx in 0u64..9u64 {
+        let byte_idx = bit_idx / 8
+        if byte_idx >= bitset.len() {
+            break
+        }
+        let bit_on = ((bitset[byte_idx] >> (bit_idx % 8).to_u8()) & 1) != 0
+        if !bit_on {
+            continue
+        }
+        match bit_idx {
+            0 => if !null_dt { stats.push(ZoneStatSpec.IsConstant) },
+            1 => if !null_dt { stats.push(ZoneStatSpec.IsSorted) },
+            2 => if !null_dt { stats.push(ZoneStatSpec.IsStrictSorted) },
+            3 => {
+                if !null_dt {
+                    stats.push(ZoneStatSpec.Max { skip_nans: true })
+                    stats.push(ZoneStatSpec.MaxIsTruncated)
+                }
+            }
+            4 => {
+                if !null_dt {
+                    stats.push(ZoneStatSpec.Min { skip_nans: true })
+                    stats.push(ZoneStatSpec.MinIsTruncated)
+                }
+            }
+            5 => if supports_legacy_sum(dtype) { stats.push(ZoneStatSpec.Other { id: "sum" }) },
+            6 => stats.push(ZoneStatSpec.NullCount),
+            7 => if supports_legacy_uncompressed_size(dtype) { stats.push(ZoneStatSpec.Other { id: "uncompressed_size_in_bytes" }) },
+            8 => if is_float_dtype(dtype) { stats.push(ZoneStatSpec.NaNCount) },
+            _ => {}
+        }
+    }
+    let zlayout = layout.children[1].clone()
+    let expected = div_ceil_u64(layout.row_count, zone_len)
+    if zlayout.row_count != expected {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.stats zone count mismatch" }
+    }
+    [
+        ZoneMapPlan {
+            zone_map_idx: 0,
+            encoding: "vortex.stats",
+            zone_len,
+            row_count: layout.row_count,
+            zone_count: zlayout.row_count,
+            logical_stats: false,
+            stats: move stats,
+            zones_layout: move zlayout,
+        }
+    ]
+}
+
+/// Inspects a column's layout node and returns its zone-map plans (empty if not zoned).
+pub fn plan_column_zone_maps(
+    layout: blood_vortex.format.Layout,
+    dtype: blood_vortex.format.DType,
+) -> Vec<ZoneMapPlan> fails { blood_vortex.fb.ParseError } {
+    if layout.encoding == "vortex.zoned" {
+        return parse_v1_zoned_plan(layout)?
+    }
+    if layout.encoding == "vortex.zoned.v2" {
+        return parse_v2_zoned_plans(layout)?
+    }
+    if layout.encoding == "vortex.stats" {
+        return parse_legacy_stats_plan(layout, dtype)?
+    }
+    []
+}
+
+// ============================================================================
+// Decoded zone-map statistics values & table
+// ============================================================================
+
+pub enum ZoneVal {
+    I64(i64)
+    U64(u64)
+    F64(f64)
+    Bool(bool)
+    Str(str)
+}
+
+pub struct ZoneEntry {
+    pub zone_idx: u64
+    pub row_start: u64
+    pub row_end: u64
+    pub min: Option<ZoneVal>
+    pub min_exact: bool
+    pub max: Option<ZoneVal>
+    pub max_exact: bool
+    pub max_unknown: bool
+    pub null_count: Option<u64>
+    pub nan_count: Option<u64>
+    pub is_constant: Option<bool>
+}
+
+pub struct ZoneTable {
+    pub col_idx: u64
+    pub col_name: str
+    pub dtype_label: str
+    pub value_type: str
+    pub is_float: bool
+    pub zone_len: u64
+    pub row_count: u64
+    pub entries: Vec<ZoneEntry>
+}
+
+priv fn col_val_at(col: blood_vortex.decode.ColumnData, i: u64) -> Option<ZoneVal> {
+    match col {
+        .Int64 { values, valid } => {
+            if !valid.is_empty() && !valid[i] { return .None }
+            .Some(ZoneVal.I64(values[i]))
+        }
+        .UInt64 { values, valid } => {
+            if !valid.is_empty() && !valid[i] { return .None }
+            .Some(ZoneVal.U64(values[i]))
+        }
+        .Float64 { values, valid } => {
+            if !valid.is_empty() && !valid[i] { return .None }
+            .Some(ZoneVal.F64(values[i]))
+        }
+        .Bool { values, valid } => {
+            if !valid.is_empty() && !valid[i] { return .None }
+            .Some(ZoneVal.Bool(values[i]))
+        }
+        .Str { values, valid } => {
+            if !valid.is_empty() && !valid[i] { return .None }
+            .Some(ZoneVal.Str(values[i].clone()))
+        }
+    }
+}
+
+priv fn is_nan_zone_val(v: ZoneVal) -> bool {
+    match v {
+        .F64(x) => x != x,
+        _ => false,
+    }
+}
+
+priv fn combine_valid(a: [bool], b: [bool], len: u64) -> Vec<bool> {
+    if a.is_empty() && b.is_empty() {
+        return []
+    }
+    let out = Vec.with_capacity<bool>(len)
+    for i in 0..len {
+        let va = if a.is_empty() { true } else { a[i] }
+        let vb = if b.is_empty() { true } else { b[i] }
+        out.push(va && vb)
+    }
+    move out
+}
+
+priv struct DecodedBoundedMax {
+    pub struct_valid: Vec<bool>
+    pub bound: blood_vortex.decode.ColumnData
+    pub unknown: Vec<bool>
+}
+
+priv fn decode_bounded_max_node(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    col_dtype: blood_vortex.format.DType,
+    len: u64,
+) -> DecodedBoundedMax fails { blood_vortex.fb.ParseError } {
+    if node.encoding == "vortex.shared" {
+        if node.children.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.shared missing child in bounded_max" }
+        }
+        return decode_bounded_max_node(seg, arr, node.children[0], col_dtype, len)?
+    }
+    if node.encoding == "vortex.null" {
+        return DecodedBoundedMax {
+            struct_valid: Vec.filled<bool>(len, false),
+            bound: blood_vortex.decode.make_all_null_column(col_dtype, len),
+            unknown: Vec.filled<bool>(len, false),
+        }
+    }
+    if node.encoding == "vortex.masked" {
+        if node.children.len() < 2 {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.masked missing children in bounded_max" }
+        }
+        let inner = decode_bounded_max_node(seg, arr, node.children[0], col_dtype, len)?
+        let mask = blood_vortex.decode.decode_validity_child(seg, arr, node.children[1], len)?
+        return DecodedBoundedMax {
+            struct_valid: combine_valid(inner.struct_valid, mask, len),
+            bound: move inner.bound,
+            unknown: move inner.unknown,
+        }
+    }
+    if node.encoding == "vortex.constant" {
+        let r = blood_vortex.decode.get_buf_range(arr, node, 0)?
+        let sv = blood_vortex.fb.decode_scalar_value(seg[r.start..r.start + r.len])?
+        match move sv {
+            .Null => {
+                return DecodedBoundedMax {
+                    struct_valid: Vec.filled<bool>(len, false),
+                    bound: blood_vortex.decode.make_all_null_column(col_dtype, len),
+                    unknown: Vec.filled<bool>(len, false),
+                }
+            }
+            .List(items) => {
+                if items.len() != 2 {
+                    fail blood_vortex.fb.ParseError.Invalid { msg: "constant bounded_max struct must have 2 fields" }
+                }
+                let bound_col = blood_vortex.decode.materialize_scalar_column(items[0], col_dtype, len)?
+                let unk_val = match items[1] {
+                    .Bool(b) => b,
+                    _ => true,
+                }
+                return DecodedBoundedMax {
+                    struct_valid: [],
+                    bound: move bound_col,
+                    unknown: Vec.filled<bool>(len, unk_val),
+                }
+            }
+            _ => fail blood_vortex.fb.ParseError.Invalid { msg: "unexpected scalar for bounded_max struct" }
+        }
+    }
+    if node.encoding == "vortex.struct" {
+        let struct_valid: Vec<bool> = []
+        let off: u64 = 0
+        if node.children.len() == 2 {
+            off = 0
+        } else if node.children.len() == 3 {
+            struct_valid = blood_vortex.decode.decode_validity_child(seg, arr, node.children[0], len)?
+            off = 1
+        } else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "bounded_max struct expected 2 or 3 children" }
+        }
+        let bound_col = blood_vortex.decode.decode_node(seg, arr, node.children[off], col_dtype, len)?
+        let unk_col = blood_vortex.decode.decode_node(
+            seg, arr, node.children[off + 1],
+            blood_vortex.format.DType.Bool { nullable: false },
+            len,
+        )?
+        let blood_vortex.decode.ColumnData.Bool { values: unk_vals, valid: unk_valid } = unk_col else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "bounded_max unknown field must be Bool" }
+        }
+        let unknown = Vec.with_capacity<bool>(len)
+        for i in 0..len {
+            if !unk_valid.is_empty() && !unk_valid[i] {
+                unknown.push(true)
+            } else {
+                unknown.push(unk_vals[i])
+            }
+        }
+        return DecodedBoundedMax {
+            struct_valid: move struct_valid,
+            bound: move bound_col,
+            unknown: move unknown,
+        }
+    }
+    fail blood_vortex.fb.ParseError.Unsupported { msg: "unsupported bounded_max encoding: ${node.encoding}" }
+}
+
+priv fn apply_stat_column_to_entries(
+    spec: ZoneStatSpec,
+    col_dtype: blood_vortex.format.DType,
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    field_node: blood_vortex.format.ArrayNode,
+    outer_valid: [bool],
+    zone_rows: u64,
+    mut entries: Vec<ZoneEntry>,
+) fails { blood_vortex.fb.ParseError } {
+    match spec {
+        .Min { .. } => {
+            let col = blood_vortex.decode.decode_node(seg, arr, field_node, col_dtype, zone_rows)?
+            for i in 0..zone_rows {
+                if !outer_valid.is_empty() && !outer_valid[i] { continue }
+                if col_val_at(col, i) is .Some(v) {
+                    if !is_nan_zone_val(v) {
+                        entries[i].min = .Some(move v)
+                        entries[i].min_exact = true
+                    }
+                }
+            }
+        }
+        .Max { .. } => {
+            let col = blood_vortex.decode.decode_node(seg, arr, field_node, col_dtype, zone_rows)?
+            for i in 0..zone_rows {
+                if !outer_valid.is_empty() && !outer_valid[i] { continue }
+                if col_val_at(col, i) is .Some(v) {
+                    if !is_nan_zone_val(v) {
+                        entries[i].max = .Some(move v)
+                        entries[i].max_exact = true
+                    }
+                }
+            }
+        }
+        .BoundedMin { .. } => {
+            let col = blood_vortex.decode.decode_node(seg, arr, field_node, col_dtype, zone_rows)?
+            for i in 0..zone_rows {
+                if !outer_valid.is_empty() && !outer_valid[i] { continue }
+                if col_val_at(col, i) is .Some(v) {
+                    entries[i].min = .Some(move v)
+                    entries[i].min_exact = false
+                }
+            }
+        }
+        .BoundedMax { .. } => {
+            let bm = decode_bounded_max_node(seg, arr, field_node, col_dtype, zone_rows)?
+            for i in 0..zone_rows {
+                if !outer_valid.is_empty() && !outer_valid[i] { continue }
+                if !bm.struct_valid.is_empty() && !bm.struct_valid[i] {
+                    // Empty (all-null) partial
+                    continue
+                }
+                if bm.unknown[i] {
+                    entries[i].max = .None
+                    entries[i].max_exact = false
+                    entries[i].max_unknown = true
+                } else if col_val_at(bm.bound, i) is .Some(v) {
+                    entries[i].max = .Some(move v)
+                    entries[i].max_exact = false
+                    entries[i].max_unknown = false
+                }
+            }
+        }
+        .MinIsTruncated => {
+            let col = blood_vortex.decode.decode_node(
+                seg, arr, field_node,
+                blood_vortex.format.DType.Bool { nullable: true },
+                zone_rows,
+            )?
+            let blood_vortex.decode.ColumnData.Bool { values, valid } = col else {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "min_is_truncated must be Bool" }
+            }
+            for i in 0..zone_rows {
+                if !outer_valid.is_empty() && !outer_valid[i] { continue }
+                if (!valid.is_empty() && !valid[i]) || values[i] {
+                    entries[i].min_exact = false
+                }
+            }
+        }
+        .MaxIsTruncated => {
+            let col = blood_vortex.decode.decode_node(
+                seg, arr, field_node,
+                blood_vortex.format.DType.Bool { nullable: true },
+                zone_rows,
+            )?
+            let blood_vortex.decode.ColumnData.Bool { values, valid } = col else {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "max_is_truncated must be Bool" }
+            }
+            for i in 0..zone_rows {
+                if !outer_valid.is_empty() && !outer_valid[i] { continue }
+                if (!valid.is_empty() && !valid[i]) || values[i] {
+                    entries[i].max_exact = false
+                }
+            }
+        }
+        .NullCount => {
+            let col = blood_vortex.decode.decode_node(
+                seg, arr, field_node,
+                blood_vortex.format.DType.Primitive { ptype: .U64, nullable: true },
+                zone_rows,
+            )?
+            let vals = col.as_u64_vec()?
+            let valid = col.valid_mask()
+            for i in 0..zone_rows {
+                if !outer_valid.is_empty() && !outer_valid[i] { continue }
+                if !valid.is_empty() && !valid[i] { continue }
+                entries[i].null_count = .Some(vals[i])
+            }
+        }
+        .NaNCount => {
+            let col = blood_vortex.decode.decode_node(
+                seg, arr, field_node,
+                blood_vortex.format.DType.Primitive { ptype: .U64, nullable: true },
+                zone_rows,
+            )?
+            let vals = col.as_u64_vec()?
+            let valid = col.valid_mask()
+            for i in 0..zone_rows {
+                if !outer_valid.is_empty() && !outer_valid[i] { continue }
+                if !valid.is_empty() && !valid[i] { continue }
+                entries[i].nan_count = .Some(vals[i])
+            }
+        }
+        .IsConstant => {
+            let col = blood_vortex.decode.decode_node(
+                seg, arr, field_node,
+                blood_vortex.format.DType.Bool { nullable: true },
+                zone_rows,
+            )?
+            let blood_vortex.decode.ColumnData.Bool { values, valid } = col else {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "is_constant must be Bool" }
+            }
+            for i in 0..zone_rows {
+                if !outer_valid.is_empty() && !outer_valid[i] { continue }
+                if !valid.is_empty() && !valid[i] { continue }
+                entries[i].is_constant = .Some(values[i])
+            }
+        }
+        .IsSorted | .IsStrictSorted | .Other { .. } => {
+            // Skip non-pruning or unrecognized aggregates without decoding.
+        }
+    }
+}
+
+priv fn apply_constant_stat_scalar_to_entries(
+    spec: ZoneStatSpec,
+    sv: blood_vortex.fb.ScalarVal,
+    col_dtype: blood_vortex.format.DType,
+    zone_rows: u64,
+    mut entries: Vec<ZoneEntry>,
+) fails { blood_vortex.fb.ParseError } {
+    match spec {
+        .Min { .. } => {
+            let col = blood_vortex.decode.materialize_scalar_column(sv, col_dtype, 1)?
+            if col_val_at(col, 0) is .Some(v) {
+                if !is_nan_zone_val(v) {
+                    for i in 0..zone_rows {
+                        entries[i].min = .Some(v.clone())
+                        entries[i].min_exact = true
+                    }
+                }
+            }
+        }
+        .Max { .. } => {
+            let col = blood_vortex.decode.materialize_scalar_column(sv, col_dtype, 1)?
+            if col_val_at(col, 0) is .Some(v) {
+                if !is_nan_zone_val(v) {
+                    for i in 0..zone_rows {
+                        entries[i].max = .Some(v.clone())
+                        entries[i].max_exact = true
+                    }
+                }
+            }
+        }
+        .BoundedMin { .. } => {
+            let col = blood_vortex.decode.materialize_scalar_column(sv, col_dtype, 1)?
+            if col_val_at(col, 0) is .Some(v) {
+                for i in 0..zone_rows {
+                    entries[i].min = .Some(v.clone())
+                    entries[i].min_exact = false
+                }
+            }
+        }
+        .BoundedMax { .. } => {
+            match sv {
+                .Null => {}
+                .List(items) if items.len() == 2 => {
+                    let unk = match items[1] { .Bool(b) => b, _ => true }
+                    if unk {
+                        for i in 0..zone_rows {
+                            entries[i].max = .None
+                            entries[i].max_exact = false
+                            entries[i].max_unknown = true
+                        }
+                    } else {
+                        let col = blood_vortex.decode.materialize_scalar_column(items[0], col_dtype, 1)?
+                        if col_val_at(col, 0) is .Some(v) {
+                            for i in 0..zone_rows {
+                                entries[i].max = .Some(v.clone())
+                                entries[i].max_exact = false
+                                entries[i].max_unknown = false
+                            }
+                        }
+                    }
+                }
+                _ => fail blood_vortex.fb.ParseError.Invalid { msg: "unexpected constant bounded_max scalar" }
+            }
+        }
+        .MinIsTruncated => {
+            if sv is .Bool(true) || sv is .Null {
+                for i in 0..zone_rows { entries[i].min_exact = false }
+            }
+        }
+        .MaxIsTruncated => {
+            if sv is .Bool(true) || sv is .Null {
+                for i in 0..zone_rows { entries[i].max_exact = false }
+            }
+        }
+        .NullCount => {
+            if sv is .U64(v) {
+                for i in 0..zone_rows { entries[i].null_count = .Some(v) }
+            } else if sv is .I64(v) && v >= 0 {
+                for i in 0..zone_rows { entries[i].null_count = .Some(v.to_u64()) }
+            }
+        }
+        .NaNCount => {
+            if sv is .U64(v) {
+                for i in 0..zone_rows { entries[i].nan_count = .Some(v) }
+            } else if sv is .I64(v) && v >= 0 {
+                for i in 0..zone_rows { entries[i].nan_count = .Some(v.to_u64()) }
+            }
+        }
+        .IsConstant => {
+            if sv is .Bool(b) {
+                for i in 0..zone_rows { entries[i].is_constant = .Some(b) }
+            }
+        }
+        .IsSorted | .IsStrictSorted | .Other { .. } => {}
+    }
+}
+
+priv fn decode_zone_root_into_entries(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    col_dtype: blood_vortex.format.DType,
+    stats: [ZoneStatSpec],
+    outer_valid_in: [bool],
+    zone_rows: u64,
+    mut entries: Vec<ZoneEntry>,
+) fails { blood_vortex.fb.ParseError } {
+    if node.encoding == "vortex.shared" {
+        if node.children.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.shared missing child in zone map" }
+        }
+        decode_zone_root_into_entries(seg, arr, node.children[0], col_dtype, stats, outer_valid_in, zone_rows, mut entries)?
+        return
+    }
+    if node.encoding == "vortex.null" {
+        return
+    }
+    if node.encoding == "vortex.masked" {
+        if node.children.len() < 2 {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.masked missing children in zone map" }
+        }
+        let mask = blood_vortex.decode.decode_validity_child(seg, arr, node.children[1], zone_rows)?
+        let merged = combine_valid(outer_valid_in, mask, zone_rows)
+        decode_zone_root_into_entries(seg, arr, node.children[0], col_dtype, stats, merged, zone_rows, mut entries)?
+        return
+    }
+    if node.encoding == "vortex.constant" {
+        let r = blood_vortex.decode.get_buf_range(arr, node, 0)?
+        let sv = blood_vortex.fb.decode_scalar_value(seg[r.start..r.start + r.len])?
+        match move sv {
+            .Null => return,
+            .List(items) => {
+                if items.len() != stats.len() {
+                    fail blood_vortex.fb.ParseError.Invalid { msg: "constant zone struct field count mismatch" }
+                }
+                for f_idx in 0..stats.len() {
+                    apply_constant_stat_scalar_to_entries(
+                        stats[f_idx].clone(), items[f_idx].clone(), col_dtype, zone_rows, mut entries,
+                    )?
+                }
+                return
+            }
+            _ => fail blood_vortex.fb.ParseError.Invalid { msg: "unexpected constant scalar for zone map struct" }
+        }
+    }
+    if node.encoding == "vortex.struct" {
+        let nfields = stats.len()
+        let struct_valid: Vec<bool> = []
+        let off: u64 = 0
+        if node.children.len() == nfields {
+            off = 0
+        } else if node.children.len() == nfields + 1 {
+            struct_valid = blood_vortex.decode.decode_validity_child(seg, arr, node.children[0], zone_rows)?
+            off = 1
+        } else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "zone map struct child count mismatch" }
+        }
+        let eff_valid = combine_valid(outer_valid_in, struct_valid, zone_rows)
+        for f_idx in 0..nfields {
+            apply_stat_column_to_entries(
+                stats[f_idx].clone(),
+                col_dtype,
+                seg,
+                arr,
+                node.children[off + f_idx],
+                eff_valid,
+                zone_rows,
+                mut entries,
+            )?
+        }
+        return
+    }
+    fail blood_vortex.fb.ParseError.Unsupported { msg: "unsupported zone map root encoding: ${node.encoding}" }
+}
+
+/// Decodes one `vortex.flat` segment of a `zones_k` layout into normalized `ZoneEntry` records.
+pub fn decode_zone_map_segment(
+    seg: [u8],
+    array_specs: [str],
+    col_idx: u64,
+    col_name: str,
+    col_dtype: blood_vortex.format.DType,
+    plan: ZoneMapPlan,
+    zone_offset: u64,
+    zone_rows: u64,
+) -> ZoneTable fails { blood_vortex.fb.ParseError } {
+    if zone_offset + zone_rows > plan.zone_count {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "zone segment range exceeds zone_count" }
+    }
+    let entries = Vec.with_capacity<ZoneEntry>(zone_rows)
+    for i in 0..zone_rows {
+        let z = zone_offset + i
+        let rs = z * plan.zone_len
+        let re_raw = rs + plan.zone_len
+        let re = if re_raw > plan.row_count { plan.row_count } else { re_raw }
+        entries.push(ZoneEntry {
+            zone_idx: z,
+            row_start: rs,
+            row_end: re,
+            min: .None,
+            min_exact: false,
+            max: .None,
+            max_exact: false,
+            max_unknown: false,
+            null_count: .None,
+            nan_count: .None,
+            is_constant: .None,
+        })
+    }
+    if zone_rows > 0 {
+        let arr = blood_vortex.format.parse_serialized_array(seg, array_specs)?
+        let empty_valid: Vec<bool> = []
+        decode_zone_root_into_entries(
+            seg, arr, arr.root, col_dtype, plan.stats, empty_valid, zone_rows, mut entries,
+        )?
+    }
+    ZoneTable {
+        col_idx,
+        col_name: col_name.clone(),
+        dtype_label: col_dtype.label(),
+        value_type: dtype_value_type(col_dtype),
+        is_float: is_float_dtype(col_dtype),
+        zone_len: plan.zone_len,
+        row_count: plan.row_count,
+        entries: move entries,
+    }
+}
+
+/// Collects flat segments from a `zones_k` layout (handles `vortex.flat` and `vortex.chunked`).
+priv fn collect_zone_layout_entries(
+    file: [u8],
+    footer: blood_vortex.format.Footer,
+    zlayout: blood_vortex.format.Layout,
+    col_idx: u64,
+    col_name: str,
+    col_dtype: blood_vortex.format.DType,
+    plan: ZoneMapPlan,
+    zone_offset: u64,
+    mut out_entries: Vec<ZoneEntry>,
+) fails { blood_vortex.fb.ParseError } {
+    if zlayout.encoding == "vortex.flat" {
+        if zlayout.segments.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "zone flat layout missing segment" }
+        }
+        let sid = zlayout.segments[0].to_u64()
+        if sid >= footer.segment_specs.len() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "zone segment id out of bounds" }
+        }
+        let sp = footer.segment_specs[sid]
+        let end = sp.offset + sp.length.to_u64()
+        if end > file.len() {
+            fail blood_vortex.fb.ParseError.Truncated { at: sp.offset }
+        }
+        let sub = decode_zone_map_segment(
+            file[sp.offset..end],
+            footer.array_specs,
+            col_idx,
+            col_name,
+            col_dtype,
+            plan,
+            zone_offset,
+            zlayout.row_count,
+        )?
+        for e in move sub.entries {
+            out_entries.push(move e)
+        }
+        return
+    }
+    if zlayout.encoding == "vortex.chunked" {
+        let off = zone_offset
+        for ch in zlayout.children {
+            collect_zone_layout_entries(
+                file, footer, ch, col_idx, col_name, col_dtype, plan, off, mut out_entries,
+            )?
+            off = off + ch.row_count
+        }
+        return
+    }
+    fail blood_vortex.fb.ParseError.Unsupported { msg: "unsupported zones layout encoding: ${zlayout.encoding}" }
+}
+
+/// Decodes all zone maps for column `col_idx` from a complete in-memory Vortex file.
+pub fn decode_column_zone_maps_from_file(
+    file: [u8],
+    meta: blood_vortex.format.VortexMeta,
+    col_idx: u64,
+) -> Vec<ZoneTable> fails { blood_vortex.fb.ParseError } {
+    let blood_vortex.format.DType.Struct { names, dtypes, .. } = meta.dtype else {
+        fail blood_vortex.fb.ParseError.Unsupported { msg: "root dtype must be Struct" }
+    }
+    if col_idx >= names.len() || col_idx >= meta.layout.children.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "column index out of bounds" }
+    }
+    let plans = plan_column_zone_maps(meta.layout.children[col_idx], dtypes[col_idx])?
+    let tables: Vec<ZoneTable> = []
+    for p in plans {
+        let entries: Vec<ZoneEntry> = []
+        collect_zone_layout_entries(
+            file, meta.footer, p.zones_layout,
+            col_idx, names[col_idx], dtypes[col_idx], p, 0, mut entries,
+        )?
+        tables.push(ZoneTable {
+            col_idx,
+            col_name: names[col_idx].clone(),
+            dtype_label: dtypes[col_idx].label(),
+            value_type: dtype_value_type(dtypes[col_idx]),
+            is_float: is_float_dtype(dtypes[col_idx]),
+            zone_len: p.zone_len,
+            row_count: p.row_count,
+            entries: move entries,
+        })
+    }
+    move tables
+}
+
+// ============================================================================
+// Sound Zone-Map Predicate Evaluation & Row-Range Pruning
+// ============================================================================
+
+pub enum ZonePredicate {
+    Eq { col: str, val: ZoneVal }
+    Neq { col: str, val: ZoneVal }
+    Lt { col: str, val: ZoneVal }
+    Lte { col: str, val: ZoneVal }
+    Gt { col: str, val: ZoneVal }
+    Gte { col: str, val: ZoneVal }
+    In { col: str, vals: Vec<ZoneVal> }
+    IsNull { col: str }
+    IsNotNull { col: str }
+    And { preds: Vec<ZonePredicate> }
+    Or { preds: Vec<ZonePredicate> }
+}
+
+/// Unsigned UTF-8 byte lexicographic comparison (matches Vortex/Arrow/Parquet ordering).
+pub fn cmp_str_utf8(a: str, b: str) -> i32 {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+    }
+    if al < bl { return -1 }
+    if al > bl { return 1 }
+    0
+}
+
+/// Compares two `ZoneVal`s. Returns `.None` if incomparable (mismatched types or NaN).
+pub fn cmp_zone_val(a: ZoneVal, b: ZoneVal) -> Option<i32> {
+    match (a, b) {
+        (.I64(x), .I64(y)) => {
+            if x < y { .Some(-1) } else if x > y { .Some(1) } else { .Some(0) }
+        }
+        (.U64(x), .U64(y)) => {
+            if x < y { .Some(-1) } else if x > y { .Some(1) } else { .Some(0) }
+        }
+        (.I64(x), .U64(y)) => {
+            if x < 0 {
+                .Some(-1)
+            } else {
+                let xu = x.to_u64()
+                if xu < y { .Some(-1) } else if xu > y { .Some(1) } else { .Some(0) }
+            }
+        }
+        (.U64(x), .I64(y)) => {
+            if y < 0 {
+                .Some(1)
+            } else {
+                let yu = y.to_u64()
+                if x < yu { .Some(-1) } else if x > yu { .Some(1) } else { .Some(0) }
+            }
+        }
+        (.F64(x), .F64(y)) => {
+            if x != x || y != y { return .None }
+            if x < y { .Some(-1) } else if x > y { .Some(1) } else { .Some(0) }
+        }
+        (.Bool(x), .Bool(y)) => {
+            if !x && y { .Some(-1) } else if x && !y { .Some(1) } else { .Some(0) }
+        }
+        (.Str(x), .Str(y)) => .Some(cmp_str_utf8(x, y)),
+        _ => .None,
+    }
+}
+
+priv fn zone_can_match_eq(entry: ZoneEntry, is_float: bool, val: ZoneVal) -> bool {
+    if is_nan_zone_val(val) {
+        return true
+    }
+    let zrows = if entry.row_end > entry.row_start { entry.row_end - entry.row_start } else { 0 }
+    if zrows == 0 { return false }
+    if entry.null_count is .Some(nc) && nc >= zrows { return false }
+    if is_float && entry.nan_count is .Some(nc) && nc >= zrows { return false }
+    if entry.min is .Some(mn) {
+        if cmp_zone_val(val, mn) is .Some(c) && c < 0 {
+            return false
+        }
+    }
+    if !entry.max_unknown && entry.max is .Some(mx) {
+        if cmp_zone_val(val, mx) is .Some(c) && c > 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `false` ONLY when the predicate is provably false for EVERY row in `entry`.
+/// Returns `true` whenever a matching row may exist (or stats are missing/inconclusive).
+pub fn zone_can_match_leaf(entry: ZoneEntry, is_float: bool, pred: ZonePredicate) -> bool {
+    let zrows = if entry.row_end > entry.row_start { entry.row_end - entry.row_start } else { 0 }
+    if zrows == 0 { return false }
+    let all_null = entry.null_count is .Some(nc) && nc >= zrows
+    let no_nulls = entry.null_count is .Some(0)
+    let all_nans = is_float && entry.nan_count is .Some(nc) && nc >= zrows
+    let no_nans = !is_float || (entry.nan_count is .Some(0))
+
+    match pred {
+        .IsNull { .. } => !no_nulls,
+        .IsNotNull { .. } => !all_null,
+        .Eq { val, .. } => zone_can_match_eq(entry, is_float, val),
+        .Neq { val, .. } => {
+            if is_nan_zone_val(val) { return true }
+            if no_nulls && no_nans && entry.min_exact && entry.max_exact && !entry.max_unknown {
+                if entry.min is .Some(mn) && entry.max is .Some(mx) {
+                    if cmp_zone_val(mn, val) is .Some(0) && cmp_zone_val(mx, val) is .Some(0) {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        .Lt { val, .. } => {
+            if is_nan_zone_val(val) { return true }
+            if all_null || all_nans { return false }
+            if entry.min is .Some(mn) {
+                if cmp_zone_val(mn, val) is .Some(c) && c >= 0 {
+                    return false
+                }
+            }
+            true
+        }
+        .Lte { val, .. } => {
+            if is_nan_zone_val(val) { return true }
+            if all_null || all_nans { return false }
+            if entry.min is .Some(mn) {
+                if cmp_zone_val(mn, val) is .Some(c) && c > 0 {
+                    return false
+                }
+            }
+            true
+        }
+        .Gt { val, .. } => {
+            if is_nan_zone_val(val) { return true }
+            if all_null || all_nans { return false }
+            if !entry.max_unknown && entry.max is .Some(mx) {
+                if cmp_zone_val(mx, val) is .Some(c) && c <= 0 {
+                    return false
+                }
+            }
+            true
+        }
+        .Gte { val, .. } => {
+            if is_nan_zone_val(val) { return true }
+            if all_null || all_nans { return false }
+            if !entry.max_unknown && entry.max is .Some(mx) {
+                if cmp_zone_val(mx, val) is .Some(c) && c < 0 {
+                    return false
+                }
+            }
+            true
+        }
+        .In { vals, .. } => {
+            if vals.is_empty() || all_null || all_nans { return false }
+            for v in vals {
+                if zone_can_match_eq(entry, is_float, v) {
+                    return true
+                }
+            }
+            false
+        }
+        .And { .. } | .Or { .. } => true,
+    }
+}
+
+/// Evaluates a single-column leaf predicate against one `ZoneTable` and returns coalesced surviving row ranges.
+pub fn prune_zone_table(table: ZoneTable, pred: ZonePredicate) -> Vec<RowRange> {
+    let raw: Vec<RowRange> = []
+    for e in table.entries {
+        if zone_can_match_leaf(e, table.is_float, pred) {
+            raw.push(RowRange { start: e.row_start, end: e.row_end })
+        }
+    }
+    normalize_ranges(raw)
+}
+
+priv fn pred_column_name(pred: ZonePredicate) -> Option<str> {
+    match pred {
+        .Eq { col, .. }
+        | .Neq { col, .. }
+        | .Lt { col, .. }
+        | .Lte { col, .. }
+        | .Gt { col, .. }
+        | .Gte { col, .. }
+        | .In { col, .. }
+        | .IsNull { col }
+        | .IsNotNull { col } => .Some(col.clone()),
+        .And { .. } | .Or { .. } => .None,
+    }
+}
+
+priv fn eval_predicate_on_file(
+    file: [u8],
+    meta: blood_vortex.format.VortexMeta,
+    col_names: [str],
+    pred: ZonePredicate,
+) -> Vec<RowRange> fails { blood_vortex.fb.ParseError } {
+    let total = meta.layout.row_count
+    if total == 0 {
+        return []
+    }
+    let full: Vec<RowRange> = [RowRange { start: 0, end: total }]
+    match pred {
+        .And { preds } => {
+            let acc = full
+            for p in preds {
+                let sub = eval_predicate_on_file(file, meta, col_names, p)?
+                acc = intersect_ranges(acc, sub)
+                if acc.is_empty() {
+                    return []
+                }
+            }
+            return move acc
+        }
+        .Or { preds } => {
+            if preds.is_empty() {
+                return []
+            }
+            let acc: Vec<RowRange> = []
+            for p in preds {
+                let sub = eval_predicate_on_file(file, meta, col_names, p)?
+                acc = union_ranges(acc, sub)
+            }
+            return move acc
+        }
+        _ => {}
+    }
+
+    let .Some(target_col) = pred_column_name(pred) else {
+        return move full
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..col_names.len() {
+        if col_names[i] == target_col {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(cidx) = found_idx else {
+        return move full
+    }
+    let tables = decode_column_zone_maps_from_file(file, meta, cidx)?
+    if tables.is_empty() {
+        return move full
+    }
+    let acc = full
+    for tbl in tables {
+        let sub = prune_zone_table(tbl, pred)
+        acc = intersect_ranges(acc, sub)
+        if acc.is_empty() {
+            return []
+        }
+    }
+    move acc
+}
+
+/// Evaluates a composable multi-column `ZonePredicate` against all relevant zone maps in `file`,
+/// returning sorted, coalesced surviving row ranges `[start, end)`.
+pub fn prune_table_row_ranges(
+    file: [u8],
+    meta: blood_vortex.format.VortexMeta,
+    pred: ZonePredicate,
+) -> Vec<RowRange> fails { blood_vortex.fb.ParseError } {
+    let blood_vortex.format.DType.Struct { names, .. } = meta.dtype else {
+        fail blood_vortex.fb.ParseError.Unsupported { msg: "root dtype must be Struct" }
+    }
+    eval_predicate_on_file(file, meta, names, pred)?
+}
+
+// ============================================================================
+// JSON serialization helpers for WASM FFI (sans-I/O planner & zone decoder)
+// ============================================================================
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34 {
+            b.push_str("\\\"")
+        } else if ch == 92 {
+            b.push_str("\\\\")
+        } else if ch == 8 {
+            b.push_str("\\b")
+        } else if ch == 12 {
+            b.push_str("\\f")
+        } else if ch == 10 {
+            b.push_str("\\n")
+        } else if ch == 13 {
+            b.push_str("\\r")
+        } else if ch == 9 {
+            b.push_str("\\t")
+        } else if ch < 32 {
+            b.push_str("\\u00")
+            b.push_hex(ch.to_u64(), 2, std.enc.Case.Lower)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(34)
+}
+
+priv fn emit_zone_flat_chunks_json(
+    footer: blood_vortex.format.Footer,
+    zlayout: blood_vortex.format.Layout,
+    cur_zone: u64,
+    mut out: std.bytes.Bytes,
+    mut count: u64,
+) fails { blood_vortex.fb.ParseError } {
+    if zlayout.encoding == "vortex.flat" {
+        if zlayout.segments.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "zone flat layout missing segment" }
+        }
+        let sid = zlayout.segments[0].to_u64()
+        if sid >= footer.segment_specs.len() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "zone segment id out of bounds" }
+        }
+        let sp = footer.segment_specs[sid]
+        if count > 0 { out.push_byte(44) }
+        out.push_str("{\"offset\":")
+        out.push_u64(sp.offset)
+        out.push_str(",\"len\":")
+        out.push_u64(sp.length.to_u64())
+        out.push_str(",\"zoneOffset\":")
+        out.push_u64(cur_zone)
+        out.push_str(",\"zoneRows\":")
+        out.push_u64(zlayout.row_count)
+        out.push_byte(125)
+        count = count + 1
+        return
+    }
+    if zlayout.encoding == "vortex.chunked" {
+        let off = cur_zone
+        for ch in zlayout.children {
+            emit_zone_flat_chunks_json(footer, ch, off, mut out, mut count)?
+            off = off + ch.row_count
+        }
+        return
+    }
+    fail blood_vortex.fb.ParseError.Unsupported { msg: "unsupported zones layout encoding in planner: ${zlayout.encoding}" }
+}
+
+priv fn push_stat_spec_json(mut out: std.bytes.Bytes, spec: ZoneStatSpec) {
+    match spec {
+        .Min { skip_nans } => {
+            out.push_str("{\"kind\":\"min\",\"skipNans\":")
+            out.push_str(if skip_nans { "true" } else { "false" })
+            out.push_byte(125)
+        }
+        .Max { skip_nans } => {
+            out.push_str("{\"kind\":\"max\",\"skipNans\":")
+            out.push_str(if skip_nans { "true" } else { "false" })
+            out.push_byte(125)
+        }
+        .BoundedMin { max_bytes } => {
+            out.push_str("{\"kind\":\"bounded_min\",\"maxBytes\":")
+            out.push_u64(max_bytes)
+            out.push_byte(125)
+        }
+        .BoundedMax { max_bytes } => {
+            out.push_str("{\"kind\":\"bounded_max\",\"maxBytes\":")
+            out.push_u64(max_bytes)
+            out.push_byte(125)
+        }
+        .NullCount => out.push_str("{\"kind\":\"null_count\"}"),
+        .NaNCount => out.push_str("{\"kind\":\"nan_count\"}"),
+        .MinIsTruncated => out.push_str("{\"kind\":\"min_is_truncated\"}"),
+        .MaxIsTruncated => out.push_str("{\"kind\":\"max_is_truncated\"}"),
+        .IsConstant => out.push_str("{\"kind\":\"is_constant\"}"),
+        .IsSorted => out.push_str("{\"kind\":\"is_sorted\"}"),
+        .IsStrictSorted => out.push_str("{\"kind\":\"is_strict_sorted\"}"),
+        .Other { id } => {
+            out.push_str("{\"kind\":\"other\",\"id\":")
+            push_json_str(mut out, id)
+            out.push_byte(125)
+        }
+    }
+}
+
+pub fn zone_plans_to_json(
+    footer: blood_vortex.format.Footer,
+    plans: [ZoneMapPlan],
+) -> std.bytes.Bytes fails { blood_vortex.fb.ParseError } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91) // '['
+    for i in 0..plans.len() {
+        let p = plans[i]
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"zoneMapIndex\":")
+        out.push_u64(p.zone_map_idx)
+        out.push_str(",\"encoding\":")
+        push_json_str(mut out, p.encoding)
+        out.push_str(",\"zoneLen\":")
+        out.push_u64(p.zone_len)
+        out.push_str(",\"rowCount\":")
+        out.push_u64(p.row_count)
+        out.push_str(",\"zoneCount\":")
+        out.push_u64(p.zone_count)
+        out.push_str(",\"logicalStats\":")
+        out.push_str(if p.logical_stats { "true" } else { "false" })
+        out.push_str(",\"stats\":[")
+        for s_idx in 0..p.stats.len() {
+            if s_idx > 0 { out.push_byte(44) }
+            push_stat_spec_json(mut out, p.stats[s_idx])
+        }
+        out.push_str("],\"chunks\":[")
+        let cnt: u64 = 0
+        emit_zone_flat_chunks_json(footer, p.zones_layout, 0, mut out, mut cnt)?
+        out.push_str("]}")
+    }
+    out.push_byte(93) // ']'
+    move out
+}
+
+priv fn push_zone_val_json(mut out: std.bytes.Bytes, v: ZoneVal) {
+    match v {
+        // Emit i64/u64 as exact decimal strings so JS BigInt suffers zero 53-bit precision loss.
+        .I64(x) => {
+            out.push_byte(34)
+            out.push_i64(x)
+            out.push_byte(34)
+        }
+        .U64(x) => {
+            out.push_byte(34)
+            out.push_u64(x)
+            out.push_byte(34)
+        }
+        .F64(x) => {
+            if std.f64.is_finite(x) {
+                out.push_str("${x}")
+            } else if x != x {
+                out.push_str("\"NaN\"")
+            } else if x > 0.0 {
+                out.push_str("\"Infinity\"")
+            } else {
+                out.push_str("\"-Infinity\"")
+            }
+        }
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Str(s) => push_json_str(mut out, s),
+    }
+}
+
+pub fn zone_table_to_json(table: ZoneTable) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"colIndex\":")
+    out.push_u64(table.col_idx)
+    out.push_str(",\"colName\":")
+    push_json_str(mut out, table.col_name)
+    out.push_str(",\"dtype\":")
+    push_json_str(mut out, table.dtype_label)
+    out.push_str(",\"valueType\":")
+    push_json_str(mut out, table.value_type)
+    out.push_str(",\"isFloat\":")
+    out.push_str(if table.is_float { "true" } else { "false" })
+    out.push_str(",\"zoneLen\":")
+    out.push_u64(table.zone_len)
+    out.push_str(",\"rowCount\":")
+    out.push_u64(table.row_count)
+    out.push_str(",\"entries\":[")
+    for i in 0..table.entries.len() {
+        let e = table.entries[i]
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"zone\":")
+        out.push_u64(e.zone_idx)
+        out.push_str(",\"rowStart\":")
+        out.push_u64(e.row_start)
+        out.push_str(",\"rowEnd\":")
+        out.push_u64(e.row_end)
+        out.push_str(",\"min\":")
+        match e.min {
+            .Some(v) => push_zone_val_json(mut out, v),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"minExact\":")
+        out.push_str(if e.min_exact { "true" } else { "false" })
+        out.push_str(",\"max\":")
+        match e.max {
+            .Some(v) => push_zone_val_json(mut out, v),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"maxExact\":")
+        out.push_str(if e.max_exact { "true" } else { "false" })
+        out.push_str(",\"maxUnknown\":")
+        out.push_str(if e.max_unknown { "true" } else { "false" })
+        out.push_str(",\"nullCount\":")
+        match e.null_count {
+            .Some(nc) => out.push_u64(nc),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"nanCount\":")
+        match e.nan_count {
+            .Some(nc) => out.push_u64(nc),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"isConstant\":")
+        match e.is_constant {
+            .Some(b) => out.push_str(if b { "true" } else { "false" }),
+            .None => out.push_str("null"),
+        }
+        out.push_byte(125)
+    }
+    out.push_str("]}")
+    move out
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "row range normalize, intersect, union" {
+    let norm = normalize_ranges([
+        RowRange { start: 20, end: 30 },
+        RowRange { start: 5, end: 5 },
+        RowRange { start: 0, end: 10 },
+        RowRange { start: 10, end: 15 },
+        RowRange { start: 12, end: 18 },
+    ])
+    assert norm.len() == 2
+    assert norm[0] == RowRange { start: 0, end: 18 }
+    assert norm[1] == RowRange { start: 20, end: 30 }
+
+    let inter = intersect_ranges(
+        [RowRange { start: 0, end: 18 }, RowRange { start: 20, end: 30 }],
+        [RowRange { start: 5, end: 25 }],
+    )
+    assert inter.len() == 2
+    assert inter[0] == RowRange { start: 5, end: 18 }
+    assert inter[1] == RowRange { start: 20, end: 25 }
+
+    let uni = union_ranges(
+        [RowRange { start: 0, end: 10 }, RowRange { start: 20, end: 30 }],
+        [RowRange { start: 8, end: 22 }],
+    )
+    assert uni.len() == 1
+    assert uni[0] == RowRange { start: 0, end: 30 }
+}
+
+test "zone pruning soundness: nulls, nans, bounded_max unknown, exact vs bounded" {
+    // Zone 0: i64 [10, 20], exact, 0 nulls
+    let z0 = ZoneEntry {
+        zone_idx: 0, row_start: 0, row_end: 100,
+        min: .Some(ZoneVal.I64(10)), min_exact: true,
+        max: .Some(ZoneVal.I64(20)), max_exact: true,
+        max_unknown: false,
+        null_count: .Some(0), nan_count: .None, is_constant: .None,
+    }
+    assert !zone_can_match_leaf(z0, false, ZonePredicate.Eq { col: "x", val: ZoneVal.I64(9) })
+    assert zone_can_match_leaf(z0, false, ZonePredicate.Eq { col: "x", val: ZoneVal.I64(10) })
+    assert zone_can_match_leaf(z0, false, ZonePredicate.Eq { col: "x", val: ZoneVal.I64(20) })
+    assert !zone_can_match_leaf(z0, false, ZonePredicate.Eq { col: "x", val: ZoneVal.I64(21) })
+    assert !zone_can_match_leaf(z0, false, ZonePredicate.Lt { col: "x", val: ZoneVal.I64(10) })
+    assert zone_can_match_leaf(z0, false, ZonePredicate.Lte { col: "x", val: ZoneVal.I64(10) })
+    assert !zone_can_match_leaf(z0, false, ZonePredicate.Gt { col: "x", val: ZoneVal.I64(20) })
+    assert zone_can_match_leaf(z0, false, ZonePredicate.Gte { col: "x", val: ZoneVal.I64(20) })
+    assert !zone_can_match_leaf(z0, false, ZonePredicate.IsNull { col: "x" })
+    assert zone_can_match_leaf(z0, false, ZonePredicate.IsNotNull { col: "x" })
+    assert !zone_can_match_leaf(z0, false, ZonePredicate.In { col: "x", vals: [ZoneVal.I64(1), ZoneVal.I64(99)] })
+    assert zone_can_match_leaf(z0, false, ZonePredicate.In { col: "x", vals: [ZoneVal.I64(1), ZoneVal.I64(15)] })
+
+    // Zone 1: constant exact 42, 0 nulls => Neq(42) pruned!
+    let z1 = ZoneEntry {
+        zone_idx: 1, row_start: 100, row_end: 200,
+        min: .Some(ZoneVal.I64(42)), min_exact: true,
+        max: .Some(ZoneVal.I64(42)), max_exact: true,
+        max_unknown: false,
+        null_count: .Some(0), nan_count: .None, is_constant: .Some(true),
+    }
+    assert !zone_can_match_leaf(z1, false, ZonePredicate.Neq { col: "x", val: ZoneVal.I64(42) })
+    assert zone_can_match_leaf(z1, false, ZonePredicate.Neq { col: "x", val: ZoneVal.I64(43) })
+
+    // Zone 2: bounded_min == bounded_max == "abc" (not exact!) => Neq("abc") MUST NOT prune!
+    let z2 = ZoneEntry {
+        zone_idx: 2, row_start: 200, row_end: 300,
+        min: .Some(ZoneVal.Str("abc")), min_exact: false,
+        max: .Some(ZoneVal.Str("abc")), max_exact: false,
+        max_unknown: false,
+        null_count: .Some(0), nan_count: .None, is_constant: .None,
+    }
+    assert zone_can_match_leaf(z2, false, ZonePredicate.Neq { col: "s", val: ZoneVal.Str("abc") })
+    assert !zone_can_match_leaf(z2, false, ZonePredicate.Eq { col: "s", val: ZoneVal.Str("abd") })
+
+    // Zone 3: all-null zone
+    let z3 = ZoneEntry {
+        zone_idx: 3, row_start: 300, row_end: 400,
+        min: .None, min_exact: false,
+        max: .None, max_exact: false,
+        max_unknown: false,
+        null_count: .Some(100), nan_count: .None, is_constant: .None,
+    }
+    assert zone_can_match_leaf(z3, false, ZonePredicate.IsNull { col: "x" })
+    assert !zone_can_match_leaf(z3, false, ZonePredicate.IsNotNull { col: "x" })
+    assert !zone_can_match_leaf(z3, false, ZonePredicate.Eq { col: "x", val: ZoneVal.I64(0) })
+
+    // Zone 4: bounded_max unknown = true, min = "mmm"
+    let z4 = ZoneEntry {
+        zone_idx: 4, row_start: 400, row_end: 500,
+        min: .Some(ZoneVal.Str("mmm")), min_exact: false,
+        max: .None, max_exact: false,
+        max_unknown: true,
+        null_count: .Some(0), nan_count: .None, is_constant: .None,
+    }
+    assert !zone_can_match_leaf(z4, false, ZonePredicate.Eq { col: "s", val: ZoneVal.Str("aaa") })
+    assert zone_can_match_leaf(z4, false, ZonePredicate.Eq { col: "s", val: ZoneVal.Str("zzz") })
+    assert zone_can_match_leaf(z4, false, ZonePredicate.Gt { col: "s", val: ZoneVal.Str("zzz") })
+
+    // Zone 5: float zone with all NaNs (null_count = 0, nan_count = 100)
+    let z5 = ZoneEntry {
+        zone_idx: 5, row_start: 500, row_end: 600,
+        min: .None, min_exact: false,
+        max: .None, max_exact: false,
+        max_unknown: false,
+        null_count: .Some(0), nan_count: .Some(100), is_constant: .None,
+    }
+    assert !zone_can_match_leaf(z5, true, ZonePredicate.IsNull { col: "f" })
+    assert zone_can_match_leaf(z5, true, ZonePredicate.IsNotNull { col: "f" })
+    assert !zone_can_match_leaf(z5, true, ZonePredicate.Eq { col: "f", val: ZoneVal.F64(1.0) })
+    assert !zone_can_match_leaf(z5, true, ZonePredicate.Lt { col: "f", val: ZoneVal.F64(100.0) })
+}
+
+test "parse v1 zoned and legacy stats metadata" {
+    // v1 metadata: version=1, zone_len=8192 (0x80 0x40), aggregate="vortex.null_count", logical_stats=true
+    let v1_meta: Vec<u8> = [
+        0x01, 0x08, 0x80, 0x40,
+        0x12, 0x15, 0x0a, 0x11,
+        118, 111, 114, 116, 101, 120, 46, 110, 117, 108, 108, 95, 99, 111, 117, 110, 116,
+        0x12, 0x00,
+        0x18, 0x01,
+    ]
+    let data_l = blood_vortex.format.Layout {
+        encoding: "vortex.flat", row_count: 20000, metadata: [], children: [], segments: [0],
+    }
+    let zones_l = blood_vortex.format.Layout {
+        encoding: "vortex.flat", row_count: 3, metadata: [], children: [], segments: [1],
+    }
+    let zoned_l = blood_vortex.format.Layout {
+        encoding: "vortex.zoned",
+        row_count: 20000,
+        metadata: move v1_meta,
+        children: [move data_l, move zones_l],
+        segments: [],
+    }
+    let plans = plan_column_zone_maps(zoned_l, blood_vortex.format.DType.Primitive { ptype: .I64, nullable: true })?
+    assert plans.len() == 1
+    assert plans[0].zone_len == 8192
+    assert plans[0].zone_count == 3
+    assert plans[0].logical_stats == true
+    assert plans[0].stats.len() == 1
+    assert plans[0].stats[0] is ZoneStatSpec.NullCount
+
+    // Legacy vortex.stats metadata: zone_len=1024 (0x00 0x04 0x00 0x00), bitset = Max(3) | Min(4) | NullCount(6) = 0x58
+    let leg_meta: Vec<u8> = [0x00, 0x04, 0x00, 0x00, 0x58]
+    let leg_data = blood_vortex.format.Layout {
+        encoding: "vortex.flat", row_count: 2500, metadata: [], children: [], segments: [0],
+    }
+    let leg_zones = blood_vortex.format.Layout {
+        encoding: "vortex.flat", row_count: 3, metadata: [], children: [], segments: [1],
+    }
+    let leg_l = blood_vortex.format.Layout {
+        encoding: "vortex.stats",
+        row_count: 2500,
+        metadata: move leg_meta,
+        children: [move leg_data, move leg_zones],
+        segments: [],
+    }
+    let lplans = plan_column_zone_maps(leg_l, blood_vortex.format.DType.Primitive { ptype: .I64, nullable: true })?
+    assert lplans.len() == 1
+    assert lplans[0].zone_len == 1024
+    assert lplans[0].stats.len() == 5 // Max, MaxIsTruncated, Min, MinIsTruncated, NullCount
+    assert lplans[0].stats[0] is ZoneStatSpec.Max { .. }
+    assert lplans[0].stats[1] is ZoneStatSpec.MaxIsTruncated
+    assert lplans[0].stats[2] is ZoneStatSpec.Min { .. }
+    assert lplans[0].stats[3] is ZoneStatSpec.MinIsTruncated
+    assert lplans[0].stats[4] is ZoneStatSpec.NullCount
+}
+
+test "parse v2 zoned metadata and scalar list decode" {
+    // v2 metadata: two ZoneMapMetadata entries (zone_len=1024 with null_count, zone_len=4096 with min+max), logical_stats=true
+    // ZoneMapMetadata 0: field 1 varint 1024 (0x08 0x80 0x08), field 2 AggregateFn("vortex.null_count", "")
+    let zm0: Vec<u8> = [
+        0x08, 0x80, 0x08,
+        0x12, 0x15, 0x0a, 0x11,
+        118, 111, 114, 116, 101, 120, 46, 110, 117, 108, 108, 95, 99, 111, 117, 110, 116,
+        0x12, 0x00,
+    ]
+    // ZoneMapMetadata 1: field 1 varint 4096 (0x08 0x80 0x20), field 2 AggregateFn("vortex.min", skip_nans=true)
+    let zm1: Vec<u8> = [
+        0x08, 0x80, 0x20,
+        0x12, 0x10, 0x0a, 0x0a,
+        118, 111, 114, 116, 101, 120, 46, 109, 105, 110,
+        0x12, 0x02, 0x08, 0x01,
+    ]
+    let v2_meta = std.bytes.Bytes.new()
+    v2_meta.push_byte(0x0a)
+    v2_meta.push_byte(zm0.len().to_u8())
+    for b in zm0 { v2_meta.push_byte(b) }
+    v2_meta.push_byte(0x0a)
+    v2_meta.push_byte(zm1.len().to_u8())
+    for b in zm1 { v2_meta.push_byte(b) }
+    v2_meta.push_byte(0x10)
+    v2_meta.push_byte(0x01)
+
+    let v2_bytes: Vec<u8> = []
+    let v2_view = v2_meta.view_of()
+    for i in 0..v2_view.len() { v2_bytes.push(v2_view[i]) }
+
+    let data_l = blood_vortex.format.Layout {
+        encoding: "vortex.flat", row_count: 5000, metadata: [], children: [], segments: [0],
+    }
+    let z0_l = blood_vortex.format.Layout {
+        encoding: "vortex.flat", row_count: 5, metadata: [], children: [], segments: [1],
+    }
+    let z1_l = blood_vortex.format.Layout {
+        encoding: "vortex.flat", row_count: 2, metadata: [], children: [], segments: [2],
+    }
+    let zoned_v2 = blood_vortex.format.Layout {
+        encoding: "vortex.zoned.v2",
+        row_count: 5000,
+        metadata: move v2_bytes,
+        children: [move data_l, move z0_l, move z1_l],
+        segments: [],
+    }
+    let plans = plan_column_zone_maps(zoned_v2, blood_vortex.format.DType.Primitive { ptype: .I64, nullable: true })?
+    assert plans.len() == 2
+    assert plans[0].zone_map_idx == 0
+    assert plans[0].zone_len == 1024
+    assert plans[0].zone_count == 5
+    assert plans[0].logical_stats == true
+    assert plans[1].zone_map_idx == 1
+    assert plans[1].zone_len == 4096
+    assert plans[1].zone_count == 2
+    assert plans[1].stats[0] is ZoneStatSpec.Min { skip_nans: true }
+
+    // ScalarVal.List: field 9 -> ListValue { values: [Str("ok"), Bool(false)] }
+    // elem 0: field 7 "ok" => 0x3a 0x02 'o' 'k' (4 bytes)
+    // elem 1: field 2 false => 0x10 0x00 (2 bytes)
+    let list_proto: Vec<u8> = [
+        0x4a, 0x0a, // field 9 (ListValue), len 10
+        0x0a, 0x04, 0x3a, 0x02, 111, 107,
+        0x0a, 0x02, 0x10, 0x00,
+    ]
+    let sv = blood_vortex.fb.decode_scalar_value(list_proto)?
+    let blood_vortex.fb.ScalarVal.List(items) = sv else { assert false; return }
+    assert items.len() == 2
+    assert items[0] is blood_vortex.fb.ScalarVal.Str("ok")
+    assert items[1] is blood_vortex.fb.ScalarVal.Bool(false)
+}

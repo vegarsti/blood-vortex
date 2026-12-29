@@ -13,6 +13,8 @@ Package {
             "vb_projection_bytes",
             "vb_decode_projection",
             "vb_plan_col_chunks",
+            "vb_plan_col_zones",
+            "vb_decode_zone_map",
             "vb_decode_flat_i64_valid",
             "vb_decode_flat_bool_valid",
             "vb_decode_flat_dict_str",
