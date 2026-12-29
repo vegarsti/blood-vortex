@@ -324,10 +324,14 @@ pub fn encode_scalar_f64(v: f64) -> Vec<u8> {
 }
 
 pub fn encode_scalar_str(s: str) -> Vec<u8> {
+    encode_scalar_str_bytes(std.bytes.of_str(s).view_of())
+}
+
+pub fn encode_scalar_str_bytes(s: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     proto_push_tag(mut b, 7, 2)
     proto_push_varint(mut b, s.len())
-    b.push_str(s)
+    b.push_bytes(s)
     std.bytes.Bytes.into_vec(move b)
 }
 

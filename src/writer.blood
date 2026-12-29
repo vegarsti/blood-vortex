@@ -5,6 +5,7 @@ pub enum ColumnKind {
     Int16
     Int64
     TimestampMillis
+    TimestampMillisUtc
     Float64
     Bool
     Utf8
@@ -32,6 +33,7 @@ pub struct VortexWriter {
     pub segment_specs: Vec<blood_vortex.format.SegmentSpec>
     pub col_chunks: Vec<Vec<ChunkSeg>>
     pub total_rows: u64
+    priv zstd_scratch: std.compress.zstd.CompressScratch
 }
 
 pub fn VortexWriter.new(move schema: Vec<ColumnSpec>) -> VortexWriter {
@@ -55,6 +57,7 @@ pub fn VortexWriter.new(move schema: Vec<ColumnSpec>) -> VortexWriter {
         segment_specs: [],
         col_chunks: move col_chunks,
         total_rows: 0,
+        zstd_scratch: std.compress.zstd.CompressScratch.new(),
     }
 }
 
@@ -303,6 +306,916 @@ priv fn encode_varbinview_node(
     }
 }
 
+priv fn pack_bool_bits_u8(valid: [u8]) -> Vec<u8> {
+    let nbytes = (valid.len() + 7) / 8
+    let out = Vec.filled<u8>(nbytes, 0)
+    for i in 0..valid.len() {
+        if valid[i] != 0u8 {
+            out[i / 8] = out[i / 8] | (1u8 << (i % 8).to_u8())
+        }
+    }
+    move out
+}
+
+priv fn make_validity_child_u8(
+    mut w: VortexWriter,
+    valid: [u8],
+    mut bufs: Vec<SerBuf>,
+) -> Vec<SerNode> {
+    if valid.is_empty() {
+        return []
+    }
+    let any_null = for v in valid {
+        if v == 0u8 { break true }
+    } else {
+        false
+    }
+    if !any_null {
+        return []
+    }
+    let bool_enc = w.intern_array_spec("vortex.bool")
+    let bidx = bufs.len().to_u16()
+    bufs.push(SerBuf { bytes: pack_bool_bits_u8(valid), align_exp: 0 })
+    [SerNode { encoding: bool_enc, metadata: [], children: [], buffer_indices: [bidx] }]
+}
+
+priv fn is_timestamp_kind(k: ColumnKind) -> bool {
+    k == .TimestampMillis || k == .TimestampMillisUtc
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+priv fn fl_order_w(k: u64) -> u64 {
+    match k {
+        0 => 0,
+        1 => 4,
+        2 => 2,
+        3 => 6,
+        4 => 1,
+        5 => 5,
+        6 => 3,
+        _ => 7,
+    }
+}
+
+priv fn fl_index_w(row: u64, lane: u64) -> u64 {
+    fl_order_w(row / 8) * 16 + (row % 8) * 128 + lane
+}
+
+priv fn bits_needed_u64(v: u64) -> u64 {
+    if v == 0 { return 0 }
+    let bw: u64 = 0
+    let x = v
+    while x > 0 {
+        bw += 1
+        x = x >> 1
+    }
+    bw
+}
+
+priv fn pack_fl_i64_deltas(values: [i64], valid: [u8], min_u: u64, bit_width: u64) -> Vec<u8> {
+    let n = values.len()
+    let num_blocks = (n + 1023) / 1024
+    let block_words = 16 * bit_width
+    let out = std.bytes.Bytes.with_capacity(num_blocks * block_words * 8)
+    let words = Vec.filled<u64>(block_words, 0u64)
+
+    for b in 0..num_blocks {
+        let base = b * 1024
+        for wi in 0..block_words { words[wi] = 0u64 }
+        for lane in 0..16u64 {
+            for row in 0..64u64 {
+                let idx = base + fl_index_w(row, lane)
+                let delta: u64 = if idx < n && (valid.is_empty() || valid[idx] != 0u8) {
+                    wrap_sub_u64(values[idx].to_u64(), min_u)
+                } else {
+                    0u64
+                }
+                let bit_pos = row * bit_width
+                let w_idx = bit_pos / 64
+                let b_off = bit_pos % 64
+                let slot = w_idx * 16 + lane
+                words[slot] = words[slot] | (delta << b_off)
+                if b_off + bit_width > 64 {
+                    let lo_bits = 64 - b_off
+                    let slot1 = (w_idx + 1) * 16 + lane
+                    words[slot1] = words[slot1] | (delta >> lo_bits)
+                }
+            }
+        }
+        for wi in 0..block_words {
+            out.push_u64_le(words[wi])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_runend_ends_node(
+    mut w: VortexWriter,
+    ends: [u64],
+    total_len: u64,
+    mut bufs: Vec<SerBuf>,
+) -> (SerNode, u64) {
+    let prim_enc = w.intern_array_spec("vortex.primitive")
+    let use_u16 = total_len <= 65_535
+    let raw = std.bytes.Bytes.with_capacity(if use_u16 { ends.len() * 2 } else { ends.len() * 4 })
+    let align_exp: u8 = if use_u16 {
+        for e in ends { raw.push_u16_le(e.to_u16()) }
+        1
+    } else {
+        for e in ends { raw.push_u32_le(e.to_u32()) }
+        2
+    }
+    let bidx = bufs.len().to_u16()
+    bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move raw), align_exp })
+    let node = SerNode {
+        encoding: prim_enc,
+        metadata: [],
+        children: [],
+        buffer_indices: [bidx],
+    }
+    // PType::U16 = 1, PType::U32 = 2
+    (move node, if use_u16 { 1u64 } else { 2u64 })
+}
+
+priv fn encode_sparse_indices_node(
+    mut w: VortexWriter,
+    indices: [u64],
+    total_len: u64,
+    mut bufs: Vec<SerBuf>,
+) -> (SerNode, u64) {
+    let prim_enc = w.intern_array_spec("vortex.primitive")
+    let use_u16 = total_len <= 65_535
+    let raw = std.bytes.Bytes.with_capacity(if use_u16 { indices.len() * 2 } else { indices.len() * 4 })
+    let align_exp: u8 = if use_u16 {
+        for idx in indices { raw.push_u16_le(idx.to_u16()) }
+        1
+    } else {
+        for idx in indices { raw.push_u32_le(idx.to_u32()) }
+        2
+    }
+    let bidx = bufs.len().to_u16()
+    bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move raw), align_exp })
+    let node = SerNode {
+        encoding: prim_enc,
+        metadata: [],
+        children: [],
+        buffer_indices: [bidx],
+    }
+    (move node, if use_u16 { 1u64 } else { 2u64 })
+}
+
+priv fn build_sparse_patches_meta(patch_len: u64, indices_pt: u64) -> Vec<u8> {
+    // PatchesMetadata: tag 1 = len, tag 3 = indices_ptype
+    let pm = std.bytes.Bytes.new()
+    blood_vortex.fb_write.proto_push_tag(mut pm, 1, 0)
+    blood_vortex.fb_write.proto_push_varint(mut pm, patch_len)
+    blood_vortex.fb_write.proto_push_tag(mut pm, 3, 0)
+    blood_vortex.fb_write.proto_push_varint(mut pm, indices_pt)
+    let pm_vec = std.bytes.Bytes.into_vec(move pm)
+
+    // SparseMetadata: tag 1 (bytes) = PatchesMetadata
+    let sm = std.bytes.Bytes.new()
+    blood_vortex.fb_write.proto_push_tag(mut sm, 1, 2)
+    blood_vortex.fb_write.proto_push_varint(mut sm, pm_vec.len())
+    sm.push_bytes(pm_vec)
+    std.bytes.Bytes.into_vec(move sm)
+}
+
+priv fn encode_i64_packed_node(
+    mut w: VortexWriter,
+    kind: ColumnKind,
+    values: [i64],
+    valid: [u8],
+    mut bufs: Vec<SerBuf>,
+) -> SerNode {
+    let n = values.len()
+    let has_null = false
+    let n_valid: u64 = 0
+    let is_const = true
+    let first_val: i64 = 0
+    let min_val: i64 = 0
+    let max_val: i64 = 0
+    let runs: u64 = 0
+    let prev_valid = false
+    let prev_val: i64 = 0
+
+    for i in 0..n {
+        let ok = valid.is_empty() || valid[i] != 0u8
+        if !ok {
+            has_null = true
+            is_const = false
+            if i == 0 || prev_valid {
+                runs += 1
+                prev_valid = false
+            }
+        } else {
+            let v = values[i]
+            if n_valid == 0 {
+                first_val = v
+                min_val = v
+                max_val = v
+            } else {
+                if v != first_val { is_const = false }
+                if v < min_val { min_val = v }
+                if v > max_val { max_val = v }
+            }
+            if i == 0 || !prev_valid || v != prev_val {
+                runs += 1
+                prev_valid = true
+                prev_val = v
+            }
+            n_valid += 1
+        }
+    }
+
+    if n > 0 && n_valid == 0 {
+        let const_enc = w.intern_array_spec("vortex.constant")
+        let bidx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 })
+        return SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [bidx] }
+    }
+    if n > 0 && is_const {
+        let const_enc = w.intern_array_spec("vortex.constant")
+        let bidx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_i64(first_val), align_exp: 0 })
+        return SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [bidx] }
+    }
+
+    // Sparse null-filled encoding for mostly-null columns (e.g. mixed-kind small org chunks)
+    if kind != .Int16 && has_null && n >= 32 && n_valid * 4 < n {
+        let sparse_enc = w.intern_array_spec("vortex.sparse")
+        let p_indices: Vec<u64> = Vec.with_capacity(n_valid)
+        let p_vals: Vec<i64> = Vec.with_capacity(n_valid)
+        for i in 0..n {
+            if valid[i] != 0u8 {
+                p_indices.push(i)
+                p_vals.push(values[i])
+            }
+        }
+        let fill_bidx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 })
+        let (idx_node, idx_pt) = encode_sparse_indices_node(mut w, p_indices.view_of(), n, mut bufs)
+        let vals_node = encode_i64_packed_node(mut w, .Int64, p_vals.view_of(), [], mut bufs)
+        let sp_node = SerNode {
+            encoding: sparse_enc,
+            metadata: build_sparse_patches_meta(n_valid, idx_pt),
+            children: [move idx_node, move vals_node],
+            buffer_indices: [fill_bidx],
+        }
+        if is_timestamp_kind(kind) {
+            let ext_enc = w.intern_array_spec("vortex.ext")
+            return SerNode { encoding: ext_enc, metadata: [], children: [move sp_node], buffer_indices: [] }
+        }
+        return move sp_node
+    }
+
+    let inner = if kind == .Int16 {
+        let prim_enc = w.intern_array_spec("vortex.primitive")
+        let raw = std.bytes.Bytes.with_capacity(n * 2)
+        for v in values { raw.push_u16_le(v.to_i16().to_u16()) }
+        let bidx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move raw), align_exp: 1 })
+        let children = make_validity_child_u8(mut w, valid, mut bufs)
+        SerNode { encoding: prim_enc, metadata: [], children: move children, buffer_indices: [bidx] }
+    } else if n >= 16 && runs * 3 < n {
+        // RLE (`vortex.runend`, including nullable runs!) for sorted / repeated / block-null columns
+        let runend_enc = w.intern_array_spec("vortex.runend")
+        let prim_enc = w.intern_array_spec("vortex.primitive")
+        let ends: Vec<u64> = Vec.with_capacity(runs)
+        let rvals = std.bytes.Bytes.with_capacity(runs * 8)
+        let rvalid: Vec<u8> = if has_null { Vec.with_capacity(runs) } else { [] }
+        let cur_ok = valid.is_empty() || valid[0] != 0u8
+        let cur_v = if cur_ok { values[0] } else { 0i64 }
+        for i in 1..n {
+            let ok = valid.is_empty() || valid[i] != 0u8
+            let v = if ok { values[i] } else { 0i64 }
+            if ok != cur_ok || (ok && v != cur_v) {
+                ends.push(i)
+                rvals.push_u64_le(cur_v.to_u64())
+                if has_null { rvalid.push(if cur_ok { 1u8 } else { 0u8 }) }
+                cur_ok = ok
+                cur_v = v
+            }
+        }
+        ends.push(n)
+        rvals.push_u64_le(cur_v.to_u64())
+        if has_null { rvalid.push(if cur_ok { 1u8 } else { 0u8 }) }
+        let (ends_node, ends_pt) = encode_runend_ends_node(mut w, ends.view_of(), n, mut bufs)
+        let vbidx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move rvals), align_exp: 3 })
+        let val_children = make_validity_child_u8(mut w, rvalid.view_of(), mut bufs)
+        let vals_node = SerNode {
+            encoding: prim_enc,
+            metadata: [],
+            children: move val_children,
+            buffer_indices: [vbidx],
+        }
+        let rm = std.bytes.Bytes.new()
+        blood_vortex.fb_write.proto_push_tag(mut rm, 1, 0)
+        blood_vortex.fb_write.proto_push_varint(mut rm, ends_pt)
+        blood_vortex.fb_write.proto_push_tag(mut rm, 2, 0)
+        blood_vortex.fb_write.proto_push_varint(mut rm, ends.len())
+        SerNode {
+            encoding: runend_enc,
+            metadata: std.bytes.Bytes.into_vec(move rm),
+            children: [move ends_node, move vals_node],
+            buffer_indices: [],
+        }
+    } else {
+        // Frame-of-Reference + FastLanes BitPacking when it saves space over raw 8B/row
+        let span = wrap_sub_u64(max_val.to_u64(), min_val.to_u64())
+        let bw = bits_needed_u64(span)
+        let packed_bytes = ((n + 1023) / 1024) * 128 * bw
+        if n >= 64 && bw >= 1 && bw <= 56 && packed_bytes + 64 < n * 8 {
+            let bp_enc = w.intern_array_spec("fastlanes.bitpacked")
+            let packed = pack_fl_i64_deltas(values, valid, min_val.to_u64(), bw)
+            let bidx = bufs.len().to_u16()
+            bufs.push(SerBuf { bytes: move packed, align_exp: 3 })
+            let children = make_validity_child_u8(mut w, valid, mut bufs)
+            let bpm = std.bytes.Bytes.new()
+            blood_vortex.fb_write.proto_push_tag(mut bpm, 1, 0)
+            blood_vortex.fb_write.proto_push_varint(mut bpm, bw)
+            let bp_node = SerNode {
+                encoding: bp_enc,
+                metadata: std.bytes.Bytes.into_vec(move bpm),
+                children: move children,
+                buffer_indices: [bidx],
+            }
+            if min_val != 0 {
+                let for_enc = w.intern_array_spec("fastlanes.for")
+                SerNode {
+                    encoding: for_enc,
+                    metadata: blood_vortex.fb_write.encode_scalar_i64(min_val),
+                    children: [move bp_node],
+                    buffer_indices: [],
+                }
+            } else {
+                move bp_node
+            }
+        } else {
+            let prim_enc = w.intern_array_spec("vortex.primitive")
+            let raw = std.bytes.Bytes.with_capacity(n * 8)
+            for v in values { raw.push_u64_le(v.to_u64()) }
+            let bidx = bufs.len().to_u16()
+            bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move raw), align_exp: 3 })
+            let children = make_validity_child_u8(mut w, valid, mut bufs)
+            SerNode { encoding: prim_enc, metadata: [], children: move children, buffer_indices: [bidx] }
+        }
+    }
+
+    if is_timestamp_kind(kind) {
+        let ext_enc = w.intern_array_spec("vortex.ext")
+        SerNode { encoding: ext_enc, metadata: [], children: [move inner], buffer_indices: [] }
+    } else {
+        move inner
+    }
+}
+
+priv fn encode_varbinview_from_dict(
+    mut w: VortexWriter,
+    dict_data: [u8],
+    dict_offsets: [u64],
+    mut bufs: Vec<SerBuf>,
+) -> SerNode {
+    let vbv_enc = w.intern_array_spec("vortex.varbinview")
+    let n = if dict_offsets.len() > 0 { dict_offsets.len() - 1 } else { 0u64 }
+    let data_buf = std.bytes.Bytes.new()
+    let views_buf = std.bytes.Bytes.with_capacity(n * 16)
+    let has_data = false
+
+    for i in 0..n {
+        let s0 = dict_offsets[i]
+        let s1 = dict_offsets[i + 1]
+        let slen = s1 - s0
+        views_buf.push_u32_le(slen.to_u32())
+        if slen <= 12 {
+            views_buf.push_bytes(dict_data[s0..s1])
+            for _ in slen..12 { views_buf.push_byte(0) }
+        } else {
+            has_data = true
+            let off = data_buf.len().to_u32()
+            data_buf.push_bytes(dict_data[s0..s1])
+            views_buf.push_bytes(dict_data[s0..s0 + 4])
+            views_buf.push_u32_le(0)
+            views_buf.push_u32_le(off)
+        }
+    }
+
+    let b_indices: Vec<u16> = []
+    if has_data {
+        let d_idx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move data_buf), align_exp: 0 })
+        b_indices.push(d_idx)
+    }
+    let v_idx = bufs.len().to_u16()
+    bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move views_buf), align_exp: 4 })
+    b_indices.push(v_idx)
+
+    SerNode {
+        encoding: vbv_enc,
+        metadata: [],
+        children: [],
+        buffer_indices: move b_indices,
+    }
+}
+
+priv fn encode_zstd_utf8_from_raw(
+    mut w: VortexWriter,
+    raw_frame: [u8],
+    n_valid: u64,
+    valid: [u8],
+    mut bufs: Vec<SerBuf>,
+) -> SerNode {
+    let zstd_enc = w.intern_array_spec("vortex.zstd")
+    let comp: Vec<u8> = []
+    let _ = std.compress.zstd.compress_with_scratch_into(raw_frame, mut w.zstd_scratch, mut comp)
+    let f_bidx = bufs.len().to_u16()
+    bufs.push(SerBuf { bytes: move comp, align_exp: 0 })
+
+    // ZstdFrameMetadata: tag 1 = uncompressed_size, tag 2 = n_values
+    let fm = std.bytes.Bytes.new()
+    blood_vortex.fb_write.proto_push_tag(mut fm, 1, 0)
+    blood_vortex.fb_write.proto_push_varint(mut fm, raw_frame.len())
+    blood_vortex.fb_write.proto_push_tag(mut fm, 2, 0)
+    blood_vortex.fb_write.proto_push_varint(mut fm, n_valid)
+    let fm_vec = std.bytes.Bytes.into_vec(move fm)
+
+    // ZstdMetadata: tag 1 = dictionary_size (0 omitted), tag 2 = frames[0], tag 3 = values_per_frame
+    let zm = std.bytes.Bytes.new()
+    blood_vortex.fb_write.proto_push_tag(mut zm, 2, 2)
+    blood_vortex.fb_write.proto_push_varint(mut zm, fm_vec.len())
+    zm.push_bytes(fm_vec)
+    blood_vortex.fb_write.proto_push_tag(mut zm, 3, 0)
+    blood_vortex.fb_write.proto_push_varint(mut zm, n_valid)
+
+    let children = make_validity_child_u8(mut w, valid, mut bufs)
+    SerNode {
+        encoding: zstd_enc,
+        metadata: std.bytes.Bytes.into_vec(move zm),
+        children: move children,
+        buffer_indices: [f_bidx],
+    }
+}
+
+priv fn encode_varbinview_from_codes(
+    mut w: VortexWriter,
+    dict_data: [u8],
+    dict_offsets: [u64],
+    codes: [u32],
+    valid: [u8],
+    mut bufs: Vec<SerBuf>,
+) -> SerNode {
+    let vbv_enc = w.intern_array_spec("vortex.varbinview")
+    let n = codes.len()
+    let data_buf = std.bytes.Bytes.new()
+    let views_buf = std.bytes.Bytes.with_capacity(n * 16)
+    let has_data = false
+
+    for i in 0..n {
+        let c = codes[i]
+        if c == 0u32 {
+            views_buf.push_u32_le(0)
+            views_buf.push_u32_le(0)
+            views_buf.push_u32_le(0)
+            views_buf.push_u32_le(0)
+        } else {
+            let di = (c - 1u32).to_u64()
+            let s0 = dict_offsets[di]
+            let s1 = dict_offsets[di + 1]
+            let slen = s1 - s0
+            views_buf.push_u32_le(slen.to_u32())
+            if slen <= 12 {
+                views_buf.push_bytes(dict_data[s0..s1])
+                for _ in slen..12 { views_buf.push_byte(0) }
+            } else {
+                has_data = true
+                let off = data_buf.len().to_u32()
+                data_buf.push_bytes(dict_data[s0..s1])
+                views_buf.push_bytes(dict_data[s0..s0 + 4])
+                views_buf.push_u32_le(0)
+                views_buf.push_u32_le(off)
+            }
+        }
+    }
+
+    let b_indices: Vec<u16> = []
+    if has_data {
+        let d_idx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move data_buf), align_exp: 0 })
+        b_indices.push(d_idx)
+    }
+    let v_idx = bufs.len().to_u16()
+    bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move views_buf), align_exp: 4 })
+    b_indices.push(v_idx)
+
+    let children = make_validity_child_u8(mut w, valid, mut bufs)
+    SerNode {
+        encoding: vbv_enc,
+        metadata: [],
+        children: move children,
+        buffer_indices: move b_indices,
+    }
+}
+
+priv fn encode_dict_codes_node(
+    mut w: VortexWriter,
+    codes: [u32],
+    use_u8: bool,
+    has_null: bool,
+    valid: [u8],
+    mut bufs: Vec<SerBuf>,
+) -> SerNode {
+    let n = codes.len()
+    let prim_enc = w.intern_array_spec("vortex.primitive")
+
+    if n >= 16 {
+        let runs: u64 = 1
+        let prev = codes[0]
+        for i in 1..n {
+            if codes[i] != prev {
+                runs += 1
+                prev = codes[i]
+            }
+        }
+        if runs * 3 < n {
+            let runend_enc = w.intern_array_spec("vortex.runend")
+            let ends: Vec<u64> = Vec.with_capacity(runs)
+            let rvals = std.bytes.Bytes.with_capacity(if use_u8 { runs } else { runs * 2 })
+            let rvalid: Vec<u8> = if has_null { Vec.with_capacity(runs) } else { [] }
+            let cur = codes[0]
+            for i in 1..n {
+                if codes[i] != cur {
+                    ends.push(i)
+                    let zb = if cur == 0u32 { 0u32 } else { cur - 1u32 }
+                    if use_u8 { rvals.push_byte(zb.to_u8()) } else { rvals.push_u16_le(zb.to_u16()) }
+                    if has_null { rvalid.push(if cur == 0u32 { 0u8 } else { 1u8 }) }
+                    cur = codes[i]
+                }
+            }
+            ends.push(n)
+            let zb_last = if cur == 0u32 { 0u32 } else { cur - 1u32 }
+            if use_u8 { rvals.push_byte(zb_last.to_u8()) } else { rvals.push_u16_le(zb_last.to_u16()) }
+            if has_null { rvalid.push(if cur == 0u32 { 0u8 } else { 1u8 }) }
+            let (ends_node, ends_pt) = encode_runend_ends_node(mut w, ends.view_of(), n, mut bufs)
+            let vbidx = bufs.len().to_u16()
+            bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move rvals), align_exp: if use_u8 { 0 } else { 1 } })
+            let val_children = make_validity_child_u8(mut w, rvalid.view_of(), mut bufs)
+            let vals_node = SerNode {
+                encoding: prim_enc,
+                metadata: [],
+                children: move val_children,
+                buffer_indices: [vbidx],
+            }
+            let rm = std.bytes.Bytes.new()
+            blood_vortex.fb_write.proto_push_tag(mut rm, 1, 0)
+            blood_vortex.fb_write.proto_push_varint(mut rm, ends_pt)
+            blood_vortex.fb_write.proto_push_tag(mut rm, 2, 0)
+            blood_vortex.fb_write.proto_push_varint(mut rm, ends.len())
+            return SerNode {
+                encoding: runend_enc,
+                metadata: std.bytes.Bytes.into_vec(move rm),
+                children: [move ends_node, move vals_node],
+                buffer_indices: [],
+            }
+        }
+    }
+
+    let codes_raw = std.bytes.Bytes.with_capacity(if use_u8 { n } else { n * 2 })
+    let align_exp: u8 = if use_u8 {
+        for c in codes { codes_raw.push_byte(if c == 0u32 { 0u8 } else { (c - 1u32).to_u8() }) }
+        0
+    } else {
+        for c in codes { codes_raw.push_u16_le(if c == 0u32 { 0u16 } else { (c - 1u32).to_u16() }) }
+        1
+    }
+    let c_bidx = bufs.len().to_u16()
+    bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move codes_raw), align_exp })
+    let code_children = make_validity_child_u8(mut w, valid, mut bufs)
+    SerNode {
+        encoding: prim_enc,
+        metadata: [],
+        children: move code_children,
+        buffer_indices: [c_bidx],
+    }
+}
+
+priv fn encode_utf8_dict_node(
+    mut w: VortexWriter,
+    dict_data: [u8],
+    dict_offsets: [u64],
+    codes: [u32],
+    mut bufs: Vec<SerBuf>,
+) -> SerNode {
+    let n = codes.len()
+    let dict_count = if dict_offsets.len() > 0 { dict_offsets.len() - 1 } else { 0u64 }
+    let has_null = false
+    let n_valid: u64 = 0
+    for c in codes {
+        if c == 0u32 { has_null = true } else { n_valid += 1 }
+    }
+
+    if n > 0 && n_valid == 0 {
+        let const_enc = w.intern_array_spec("vortex.constant")
+        let bidx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 })
+        return SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [bidx] }
+    }
+
+    if n > 0 && !has_null && dict_count == 1 {
+        let s0 = dict_offsets[0]
+        let s1 = dict_offsets[1]
+        let const_enc = w.intern_array_spec("vortex.constant")
+        let bidx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_str_bytes(dict_data[s0..s1]), align_exp: 0 })
+        return SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [bidx] }
+    }
+
+    // Check if all valid codes share one single dict entry when dict_count > 1 (e.g. shared labels)
+    if n > 0 && !has_null {
+        let c0 = codes[0]
+        let all_same = for i in 1..n {
+            if codes[i] != c0 { break false }
+        } else {
+            true
+        }
+        if all_same {
+            let di = (c0 - 1u32).to_u64()
+            let const_enc = w.intern_array_spec("vortex.constant")
+            let bidx = bufs.len().to_u16()
+            bufs.push(SerBuf {
+                bytes: blood_vortex.fb_write.encode_scalar_str_bytes(dict_data[dict_offsets[di]..dict_offsets[di + 1]]),
+                align_exp: 0,
+            })
+            return SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [bidx] }
+        }
+    }
+
+    // Sparse null-filled encoding for mostly-null string columns
+    if has_null && n >= 32 && n_valid * 4 < n {
+        let sparse_enc = w.intern_array_spec("vortex.sparse")
+        let p_indices: Vec<u64> = Vec.with_capacity(n_valid)
+        let p_codes: Vec<u32> = Vec.with_capacity(n_valid)
+        for i in 0..n {
+            if codes[i] != 0u32 {
+                p_indices.push(i)
+                p_codes.push(codes[i])
+            }
+        }
+        let fill_bidx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 })
+        let (idx_node, idx_pt) = encode_sparse_indices_node(mut w, p_indices.view_of(), n, mut bufs)
+        let vals_node = encode_utf8_dict_node(mut w, dict_data, dict_offsets, p_codes.view_of(), mut bufs)
+        return SerNode {
+            encoding: sparse_enc,
+            metadata: build_sparse_patches_meta(n_valid, idx_pt),
+            children: [move idx_node, move vals_node],
+            buffer_indices: [fill_bidx],
+        }
+    }
+
+    let valid: Vec<u8> = if has_null {
+        let v = Vec.with_capacity<u8>(n)
+        for c in codes { v.push(if c == 0u32 { 0u8 } else { 1u8 }) }
+        move v
+    } else {
+        []
+    }
+
+    if dict_count > 0 && dict_count <= 65_535 && dict_count * 2 < n {
+        let dict_enc = w.intern_array_spec("vortex.dict")
+        let use_u8 = dict_count <= 256
+        let codes_node = encode_dict_codes_node(mut w, codes, use_u8, has_null, valid.view_of(), mut bufs)
+        let vals_node = if dict_data.len() >= 1024 {
+            let frame = std.bytes.Bytes.with_capacity(dict_data.len() + dict_count * 4)
+            for i in 0..dict_count {
+                let s0 = dict_offsets[i]
+                let s1 = dict_offsets[i + 1]
+                frame.push_u32_le((s1 - s0).to_u32())
+                frame.push_bytes(dict_data[s0..s1])
+            }
+            encode_zstd_utf8_from_raw(mut w, frame.view_of(), dict_count, [], mut bufs)
+        } else {
+            encode_varbinview_from_dict(mut w, dict_data, dict_offsets, mut bufs)
+        }
+
+        let dm = std.bytes.Bytes.new()
+        blood_vortex.fb_write.proto_push_tag(mut dm, 1, 0)
+        blood_vortex.fb_write.proto_push_varint(mut dm, dict_count)
+        if !use_u8 {
+            blood_vortex.fb_write.proto_push_tag(mut dm, 2, 0)
+            blood_vortex.fb_write.proto_push_varint(mut dm, 1)
+        }
+        if has_null {
+            blood_vortex.fb_write.proto_push_tag(mut dm, 3, 0)
+            blood_vortex.fb_write.proto_push_varint(mut dm, 1)
+        }
+        return SerNode {
+            encoding: dict_enc,
+            metadata: std.bytes.Bytes.into_vec(move dm),
+            children: [move codes_node, move vals_node],
+            buffer_indices: [],
+        }
+    }
+
+    // High-cardinality fallback: compress with vortex.zstd when payload >= 1 KiB
+    let total_str_bytes: u64 = 0
+    for c in codes {
+        if c != 0u32 {
+            let di = (c - 1u32).to_u64()
+            total_str_bytes += (dict_offsets[di + 1] - dict_offsets[di])
+        }
+    }
+    if total_str_bytes >= 1024 {
+        let frame = std.bytes.Bytes.with_capacity(total_str_bytes + n_valid * 4)
+        for c in codes {
+            if c != 0u32 {
+                let di = (c - 1u32).to_u64()
+                let s0 = dict_offsets[di]
+                let s1 = dict_offsets[di + 1]
+                frame.push_u32_le((s1 - s0).to_u32())
+                frame.push_bytes(dict_data[s0..s1])
+            }
+        }
+        encode_zstd_utf8_from_raw(mut w, frame.view_of(), n_valid, valid.view_of(), mut bufs)
+    } else {
+        encode_varbinview_from_codes(mut w, dict_data, dict_offsets, codes, valid.view_of(), mut bufs)
+    }
+}
+
+/// Zero-copy packed column chunk writers (call one per column `0..schema.len()`,
+/// then `commit_chunk(rows)`).
+pub fn VortexWriter.write_col_all_null(
+    mut w: VortexWriter,
+    col_idx: u64,
+    count: u64,
+) fails { blood_vortex.fb.ParseError } {
+    if col_idx >= w.schema.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "column index out of range" }
+    }
+    if count > 0 && !w.schema[col_idx].nullable {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "null value in non-nullable column ${w.schema[col_idx].name}" }
+    }
+    let bufs: Vec<SerBuf> = [SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 }]
+    let const_enc = w.intern_array_spec("vortex.constant")
+    let root = SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
+    let (seg_bytes, align_exp) = pack_serialized_array(root, bufs)
+    let seg_id = w.write_segment(seg_bytes, align_exp)
+    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: count })
+}
+
+pub fn VortexWriter.write_col_i32_packed(
+    mut w: VortexWriter,
+    col_idx: u64,
+    values: [i32],
+    valid: [u8],
+) fails { blood_vortex.fb.ParseError } {
+    if col_idx >= w.schema.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "column index out of range" }
+    }
+    let spec = w.schema[col_idx]
+    let vals64: Vec<i64> = Vec.with_capacity(values.len())
+    for v in values { vals64.push(v.to_i64()) }
+    w.write_col_i64_packed(col_idx, vals64.view_of(), valid)?
+    let _ = spec
+}
+
+pub fn VortexWriter.write_col_i64_packed(
+    mut w: VortexWriter,
+    col_idx: u64,
+    values: [i64],
+    valid: [u8],
+) fails { blood_vortex.fb.ParseError } {
+    if col_idx >= w.schema.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "column index out of range" }
+    }
+    let spec = w.schema[col_idx]
+    if spec.kind != .Int16 && spec.kind != .Int64 && !is_timestamp_kind(spec.kind) {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "column data type does not match schema for ${spec.name}" }
+    }
+    if !valid.is_empty() && valid.len() != values.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "validity mask length mismatch in column ${spec.name}" }
+    }
+    if !spec.nullable {
+        for v in valid {
+            if v == 0u8 {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "null value in non-nullable column ${spec.name}" }
+            }
+        }
+    }
+    let bufs: Vec<SerBuf> = []
+    let root = encode_i64_packed_node(mut w, spec.kind, values, valid, mut bufs)
+    let (seg_bytes, align_exp) = pack_serialized_array(root, bufs)
+    let seg_id = w.write_segment(seg_bytes, align_exp)
+    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: values.len() })
+}
+
+pub fn VortexWriter.write_col_bool_state(
+    mut w: VortexWriter,
+    col_idx: u64,
+    state: [u8],
+) fails { blood_vortex.fb.ParseError } {
+    if col_idx >= w.schema.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "column index out of range" }
+    }
+    let spec = w.schema[col_idx]
+    if spec.kind != .Bool {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "column data type does not match schema for ${spec.name}" }
+    }
+    let n = state.len()
+    let has_null = false
+    let has_false = false
+    let has_true = false
+    for s in state {
+        if s == 0u8 { has_null = true }
+        else if s == 1u8 { has_false = true }
+        else { has_true = true }
+    }
+    if !spec.nullable && has_null {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "null value in non-nullable column ${spec.name}" }
+    }
+    let bufs: Vec<SerBuf> = []
+    let root = if n > 0 && !has_false && !has_true {
+        let const_enc = w.intern_array_spec("vortex.constant")
+        bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 })
+        SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
+    } else if n > 0 && !has_null && (!has_false || !has_true) {
+        let const_enc = w.intern_array_spec("vortex.constant")
+        bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_bool(has_true), align_exp: 0 })
+        SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
+    } else {
+        let bool_enc = w.intern_array_spec("vortex.bool")
+        let nbytes = (n + 7) / 8
+        let val_bits = Vec.filled<u8>(nbytes, 0u8)
+        for i in 0..n {
+            if state[i] >= 2u8 {
+                val_bits[i / 8] = val_bits[i / 8] | (1u8 << (i % 8).to_u8())
+            }
+        }
+        bufs.push(SerBuf { bytes: move val_bits, align_exp: 0 })
+        let children: Vec<SerNode> = if has_null {
+            let valid_bits = Vec.filled<u8>(nbytes, 0u8)
+            for i in 0..n {
+                if state[i] != 0u8 {
+                    valid_bits[i / 8] = valid_bits[i / 8] | (1u8 << (i % 8).to_u8())
+                }
+            }
+            let bidx = bufs.len().to_u16()
+            bufs.push(SerBuf { bytes: move valid_bits, align_exp: 0 })
+            [SerNode { encoding: bool_enc, metadata: [], children: [], buffer_indices: [bidx] }]
+        } else {
+            []
+        }
+        SerNode { encoding: bool_enc, metadata: [], children: move children, buffer_indices: [0] }
+    }
+    let (seg_bytes, align_exp) = pack_serialized_array(root, bufs)
+    let seg_id = w.write_segment(seg_bytes, align_exp)
+    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: n })
+}
+
+pub fn VortexWriter.write_col_utf8_dict(
+    mut w: VortexWriter,
+    col_idx: u64,
+    dict_data: [u8],
+    dict_offsets: [u64],
+    codes: [u32],
+) fails { blood_vortex.fb.ParseError } {
+    if col_idx >= w.schema.len() {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "column index out of range" }
+    }
+    let spec = w.schema[col_idx]
+    if spec.kind != .Utf8 {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "column data type does not match schema for ${spec.name}" }
+    }
+    if !spec.nullable {
+        for c in codes {
+            if c == 0u32 {
+                fail blood_vortex.fb.ParseError.Invalid { msg: "null value in non-nullable column ${spec.name}" }
+            }
+        }
+    }
+    let bufs: Vec<SerBuf> = []
+    let root = encode_utf8_dict_node(mut w, dict_data, dict_offsets, codes, mut bufs)
+    let (seg_bytes, align_exp) = pack_serialized_array(root, bufs)
+    let seg_id = w.write_segment(seg_bytes, align_exp)
+    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: codes.len() })
+}
+
+pub fn VortexWriter.commit_chunk(mut w: VortexWriter, rows: u64) fails { blood_vortex.fb.ParseError } {
+    if w.col_chunks.is_empty() { return }
+    let expected_chunks = w.col_chunks[0].len()
+    for i in 0..w.col_chunks.len() {
+        if w.col_chunks[i].len() != expected_chunks {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "incomplete chunk column writes" }
+        }
+        if expected_chunks > 0 && w.col_chunks[i][expected_chunks - 1].rows != rows {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "inconsistent row count in column ${w.schema[i].name}" }
+        }
+    }
+    w.total_rows = w.total_rows + rows
+}
+
 priv fn VortexWriter.encode_column_chunk(
     mut w: VortexWriter,
     spec: ColumnSpec,
@@ -310,48 +1223,15 @@ priv fn VortexWriter.encode_column_chunk(
 ) -> (Vec<u8>, u8) fails { blood_vortex.fb.ParseError } {
     let bufs: Vec<SerBuf> = []
     let root = match (spec.kind, col) {
-        (.Int16 | .Int64 | .TimestampMillis, .Int64 { values, valid }) => {
-            if !values.is_empty() && all_null(valid) {
-                let const_enc = w.intern_array_spec("vortex.constant")
-                bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 })
-                SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
+        (.Int16 | .Int64 | .TimestampMillis | .TimestampMillisUtc, .Int64 { values, valid }) => {
+            let valid_u8: Vec<u8> = if valid.is_empty() {
+                []
             } else {
-                // Check if constant (all valid and equal)
-                let is_const = !values.is_empty() && !has_any_null(valid)
-                if is_const {
-                    let first = values[0]
-                    for v in values {
-                        if v != first { is_const = false; break }
-                    }
-                }
-                let node = if is_const {
-                    let const_enc = w.intern_array_spec("vortex.constant")
-                    bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_i64(values[0]), align_exp: 0 })
-                    SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
-                } else {
-                    let prim_enc = w.intern_array_spec("vortex.primitive")
-                    let raw = std.bytes.Bytes.new()
-                    let align_exp: u8 = match spec.kind {
-                        .Int16 => {
-                            for v in values { raw.push_u16_le(v.to_i16().to_u16()) }
-                            1
-                        }
-                        _ => {
-                            for v in values { raw.push_u64_le(v.to_u64()) }
-                            3
-                        }
-                    }
-                    bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move raw), align_exp })
-                    let children = make_validity_child(mut w, valid, mut bufs)
-                    SerNode { encoding: prim_enc, metadata: [], children: move children, buffer_indices: [0] }
-                }
-                if spec.kind == .TimestampMillis {
-                    let ext_enc = w.intern_array_spec("vortex.ext")
-                    SerNode { encoding: ext_enc, metadata: [], children: [move node], buffer_indices: [] }
-                } else {
-                    move node
-                }
+                let v = Vec.with_capacity<u8>(valid.len())
+                for b in valid { v.push(if b { 1u8 } else { 0u8 }) }
+                move v
             }
+            encode_i64_packed_node(mut w, spec.kind, values.view_of(), valid_u8.view_of(), mut bufs)
         }
         (.Float64, .Float64 { values, valid }) => {
             if !values.is_empty() && all_null(valid) {
@@ -469,7 +1349,7 @@ priv fn VortexWriter.encode_column_chunk(
 
 priv fn kind_matches_data(kind: ColumnKind, col: blood_vortex.decode.ColumnData) -> bool {
     match (kind, col) {
-        (.Int16 | .Int64 | .TimestampMillis, .Int64 { .. }) => true,
+        (.Int16 | .Int64 | .TimestampMillis | .TimestampMillisUtc, .Int64 { .. }) => true,
         (.Float64, .Float64 { .. }) => true,
         (.Bool, .Bool { .. }) => true,
         (.Utf8, .Str { .. }) => true,
@@ -537,7 +1417,7 @@ priv fn build_dtype_fb(schema: [ColumnSpec]) -> Vec<u8> {
                 fb.add_offset(1, inner)
                 fb.end_table()
             }
-            .TimestampMillis => {
+            .TimestampMillis | .TimestampMillisUtc => {
                 // Storage DType: Primitive(I64, nullable)
                 fb.start_table()
                 fb.add_u8(0, 7, 0)
@@ -548,9 +1428,13 @@ priv fn build_dtype_fb(schema: [ColumnSpec]) -> Vec<u8> {
                 fb.add_offset(1, prim_inner)
                 let storage_dt = fb.end_table()
 
-                // Extension: id="vortex.timestamp", metadata=[2u8 (ms), 0, 0 (tz len=0)]
+                // Extension: id="vortex.timestamp", metadata=[2u8 (ms), tz_len_le16, tz_bytes...]
                 let id_off = fb.create_string("vortex.timestamp")
-                let meta_bytes: Vec<u8> = [2, 0, 0]
+                let meta_bytes: Vec<u8> = if col.kind == .TimestampMillisUtc {
+                    [2, 3, 0, 85, 84, 67] // ms, tz="UTC"
+                } else {
+                    [2, 0, 0]
+                }
                 let meta_off = fb.create_bytes(meta_bytes)
                 fb.start_table()
                 fb.add_offset(0, id_off)
@@ -797,4 +1681,114 @@ test "write and roundtrip vortex file in Blood" {
     assert reqs[0] == 10
     assert req_v[1] == false
     assert reqs[5] == 60
+}
+
+test "packed encodings roundtrip (const, runend, bitpacked+for, dict u8/u16, zstd, bool)" {
+    let schema: Vec<ColumnSpec> = [
+        ColumnSpec { name: "schema_version", kind: .Int16, nullable: false },
+        ColumnSpec { name: "bucket_start", kind: .TimestampMillisUtc, nullable: false },
+        ColumnSpec { name: "requests", kind: .Int64, nullable: true },
+        ColumnSpec { name: "cost", kind: .Int64, nullable: true },
+        ColumnSpec { name: "all_null", kind: .Int64, nullable: true },
+        ColumnSpec { name: "via_openrouter", kind: .Bool, nullable: true },
+        ColumnSpec { name: "flag_mix", kind: .Bool, nullable: true },
+        ColumnSpec { name: "model", kind: .Utf8, nullable: true },
+        ColumnSpec { name: "session_key", kind: .Utf8, nullable: true },
+    ]
+    let w = VortexWriter.new(move schema)
+    let n: u64 = 1500
+    let sv: Vec<i32> = Vec.filled<i32>(n, 22i32)
+    let bkt: Vec<i64> = Vec.with_capacity(n)
+    let req: Vec<i64> = Vec.with_capacity(n)
+    let req_v: Vec<u8> = Vec.with_capacity(n)
+    let cost: Vec<i64> = Vec.with_capacity(n)
+    let vor: Vec<u8> = Vec.filled<u8>(n, 1u8) // all false
+    let fmix: Vec<u8> = Vec.with_capacity(n)
+
+    // Build small sorted model dict (2 entries, triggers dict + runend)
+    let md_data: Vec<u8> = []
+    let md_off: Vec<u64> = [0u64]
+    md_data.push_str("claude-sonnet-4-6"); md_off.push(md_data.len())
+    md_data.push_str("gpt-5.4"); md_off.push(md_data.len())
+    let md_codes: Vec<u32> = Vec.with_capacity(n)
+
+    // Build >256-entry session dict (320 entries, triggers dict u16 + zstd values)
+    let sd_data: Vec<u8> = []
+    let sd_off: Vec<u64> = [0u64]
+    for s in 0..320u64 {
+        sd_data.push_str("sess_${s}_0123456789abcdef")
+        sd_off.push(sd_data.len())
+    }
+    let sd_codes: Vec<u32> = Vec.with_capacity(n)
+
+    for i in 0..n {
+        bkt.push(1_700_000_000_000i64 + (i / 250).to_i64() * 3_600_000i64)
+        let is_null = (i % 17) == 0
+        req.push(if is_null { 0i64 } else { (i % 97 + 1).to_i64() })
+        req_v.push(if is_null { 0u8 } else { 1u8 })
+        cost.push(1_000_000_000i64 + (i * 13 % 5000).to_i64())
+        fmix.push((i % 3).to_u8())
+        md_codes.push(if i < 750 { 1u32 } else { 2u32 })
+        sd_codes.push(if (i % 29) == 0 { 0u32 } else { ((i % 320) + 1).to_u32() })
+    }
+
+    w.write_col_i32_packed(0, sv.view_of(), [])?
+    w.write_col_i64_packed(1, bkt.view_of(), [])?
+    w.write_col_i64_packed(2, req.view_of(), req_v.view_of())?
+    w.write_col_i64_packed(3, cost.view_of(), [])?
+    w.write_col_all_null(4, n)?
+    w.write_col_bool_state(5, vor.view_of())?
+    w.write_col_bool_state(6, fmix.view_of())?
+    w.write_col_utf8_dict(7, md_data.view_of(), md_off.view_of(), md_codes.view_of())?
+    w.write_col_utf8_dict(8, sd_data.view_of(), sd_off.view_of(), sd_codes.view_of())?
+    w.commit_chunk(n)?
+
+    let bytes = w.finish([])
+    let tbl = blood_vortex.decode.read_table(bytes)?
+    assert tbl.row_count == n
+    assert tbl.columns.len() == 9
+
+    let .Int64 { values: sv_out, .. } = tbl.columns[0] else { assert false; return }
+    assert sv_out[0] == 22 && sv_out[n - 1] == 22
+
+    let .Int64 { values: bkt_out, .. } = tbl.columns[1] else { assert false; return }
+    for i in 0..n { assert bkt_out[i] == bkt[i] }
+
+    let .Int64 { values: req_out, valid: req_vo } = tbl.columns[2] else { assert false; return }
+    for i in 0..n {
+        if req_v[i] == 0u8 { assert !req_vo[i] } else { assert req_vo[i] && req_out[i] == req[i] }
+    }
+
+    let .Int64 { values: cost_out, .. } = tbl.columns[3] else { assert false; return }
+    for i in 0..n { assert cost_out[i] == cost[i] }
+
+    let .Int64 { valid: null_vo, .. } = tbl.columns[4] else { assert false; return }
+    for i in 0..n { assert !null_vo[i] }
+
+    let .Bool { values: vor_out, valid: vor_vo } = tbl.columns[5] else { assert false; return }
+    assert vor_vo.is_empty()
+    for i in 0..n { assert !vor_out[i] }
+
+    let .Bool { values: fm_out, valid: fm_vo } = tbl.columns[6] else { assert false; return }
+    for i in 0..n {
+        if fmix[i] == 0u8 { assert !fm_vo[i] }
+        else { assert fm_vo[i] && fm_out[i] == (fmix[i] == 2u8) }
+    }
+
+    let .Str { values: md_out, .. } = tbl.columns[7] else { assert false; return }
+    assert md_out[0] == "claude-sonnet-4-6"
+    assert md_out[749] == "claude-sonnet-4-6"
+    assert md_out[750] == "gpt-5.4"
+    assert md_out[n - 1] == "gpt-5.4"
+
+    let .Str { values: sd_out, valid: sd_vo } = tbl.columns[8] else { assert false; return }
+    for i in 0..n {
+        if (i % 29) == 0 {
+            assert !sd_vo[i]
+        } else {
+            assert sd_vo[i]
+            let s = i % 320
+            assert sd_out[i] == "sess_${s}_0123456789abcdef"
+        }
+    }
 }
