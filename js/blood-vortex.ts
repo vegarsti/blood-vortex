@@ -2079,20 +2079,98 @@ export class VortexHttpError extends Error {
   }
 }
 
+const DEFAULT_MAX_TAIL_BYTES = 16 * 1024 * 1024;
+
+function readFbFieldPos(dv: DataView, tablePos: number, fieldIdx: number): number | null {
+  if (tablePos < 0 || tablePos + 4 > dv.byteLength) return null;
+  const vtableRel = dv.getInt32(tablePos, true);
+  const vtablePos = tablePos - vtableRel;
+  if (vtablePos < 0 || vtablePos + 4 > dv.byteLength) return null;
+  const vtableLen = dv.getUint16(vtablePos, true);
+  const slotOff = 4 + fieldIdx * 2;
+  if (slotOff + 2 > vtableLen || vtablePos + slotOff + 2 > dv.byteLength) return null;
+  const fieldRel = dv.getUint16(vtablePos + slotOff, true);
+  if (fieldRel === 0) return null;
+  const abs = tablePos + fieldRel;
+  return abs >= 0 && abs < dv.byteLength ? abs : null;
+}
+
+/**
+ * Reads the Vortex v1 EOF marker and Postscript FlatBuffer from `tail` to
+ * compute the exact suffix byte length (`fileLength - min(dtype, layout, footer)`)
+ * required to parse all file metadata. Returns `null` if `tail` does not hold a
+ * valid Vortex v1 Postscript.
+ */
+export function parseVortexRequiredTailBytes(tail: Uint8Array, fileLength: number): number | null {
+  if (!Number.isSafeInteger(fileLength) || fileLength < 8 || tail.byteLength < 8) {
+    return null;
+  }
+  const n = tail.byteLength;
+  if (
+    tail[n - 4] !== 86 || // 'V'
+    tail[n - 3] !== 84 || // 'T'
+    tail[n - 2] !== 88 || // 'X'
+    tail[n - 1] !== 70 // 'F'
+  ) {
+    return null;
+  }
+  const tailDv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+  const version = tailDv.getUint16(n - 8, true);
+  if (version !== 1) return null;
+  const psLen = tailDv.getUint16(n - 6, true);
+  if (8 + psLen > n) return null;
+
+  const psBuf = tail.subarray(n - 8 - psLen, n - 8);
+  const psDv = new DataView(psBuf.buffer, psBuf.byteOffset, psBuf.byteLength);
+  if (psDv.byteLength < 4) return null;
+  const root = psDv.getUint32(0, true);
+
+  let minOffset: bigint | null = null;
+  // Postscript fields: 0=dtype (optional), 1=layout (required), 3=footer (required)
+  for (const fieldIdx of [0, 1, 3]) {
+    const ptrPos = readFbFieldPos(psDv, root, fieldIdx);
+    if (ptrPos === null) {
+      if (fieldIdx === 1 || fieldIdx === 3) return null;
+      continue;
+    }
+    if (ptrPos + 4 > psDv.byteLength) return null;
+    const segTable = ptrPos + psDv.getUint32(ptrPos, true);
+    const offPos = readFbFieldPos(psDv, segTable, 0);
+    if (offPos === null || offPos + 8 > psDv.byteLength) return null;
+    const offset = psDv.getBigUint64(offPos, true);
+    if (minOffset === null || offset < minOffset) {
+      minOffset = offset;
+    }
+  }
+  if (minOffset === null) return null;
+  const required = BigInt(fileLength) - minOffset;
+  if (required < 8n || required > BigInt(fileLength) || required > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return null;
+  }
+  return Number(required);
+}
+
 /**
  * ETag-pinned HTTP Range reader for presigned R2 `.vortex` GET capability URLs.
  *
- * Uses a single suffix Range GET (never HEAD, which SigV4 GET signatures and R2
- * CORS reject) to fetch the file tail, total length, and ETag, and requires HTTP
- * 206 + matching Content-Range + ETag on all reads.
+ * Uses a suffix Range GET (never HEAD, which SigV4 GET signatures and R2 CORS
+ * reject) to fetch the file tail, total length, and ETag, and requires HTTP 206
+ * + matching Content-Range + ETag on all reads. If the Vortex Postscript shows
+ * that the file's `dtype + layout + footer` metadata exceeds `tailBytesHint`,
+ * automatically fetches only the exact missing prefix (up to `maxTailBytes`)
+ * with `If-Match` pinning.
  */
 export async function openHttpVortexRangeReader(
   url: string,
   fetchImpl: typeof globalThis.fetch = globalThis.fetch,
   tailBytesHint = 600 * 1024,
+  maxTailBytes = DEFAULT_MAX_TAIL_BYTES,
 ): Promise<{ reader: RangeReader; tail: Uint8Array; etag: string }> {
   if (!Number.isSafeInteger(tailBytesHint) || tailBytesHint < 12) {
     throw new RangeError(`Invalid tailBytesHint: ${tailBytesHint}`);
+  }
+  if (!Number.isSafeInteger(maxTailBytes) || maxTailBytes < tailBytesHint) {
+    throw new RangeError(`Invalid maxTailBytes: ${maxTailBytes}`);
   }
   const initial = await fetchImpl(url, {
     method: "GET",
@@ -2112,7 +2190,7 @@ export async function openHttpVortexRangeReader(
   if (byteLength < 12 || end !== byteLength - 1) {
     throw new Error(`Unexpected suffix Content-Range: bytes ${start}-${end}/${byteLength}`);
   }
-  const tail = new Uint8Array(await initial.arrayBuffer());
+  let tail = new Uint8Array(await initial.arrayBuffer());
   if (tail.byteLength !== end - start + 1) {
     throw new Error(
       `Vortex tail length mismatch: expected ${end - start + 1}, got ${tail.byteLength}`,
@@ -2152,6 +2230,22 @@ export async function openHttpVortexRangeReader(
       return body;
     },
   };
+
+  const requiredTail = parseVortexRequiredTailBytes(tail, byteLength);
+  if (requiredTail !== null && requiredTail > tail.byteLength) {
+    if (requiredTail > maxTailBytes) {
+      throw new Error(
+        `Vortex metadata tail (${requiredTail} bytes) exceeds maxTailBytes (${maxTailBytes})`,
+      );
+    }
+    const missingLen = requiredTail - tail.byteLength;
+    const prefixStart = byteLength - requiredTail;
+    const prefix = await reader.readRange(prefixStart, missingLen);
+    const merged = new Uint8Array(requiredTail);
+    merged.set(prefix, 0);
+    merged.set(tail, prefix.byteLength);
+    tail = merged;
+  }
 
   return { reader, tail, etag };
 }

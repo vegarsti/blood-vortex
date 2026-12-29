@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import {
   BloodVortexRuntime,
   CoalescingRangeReader,
+  openHttpVortexRangeReader,
+  parseVortexRequiredTailBytes,
 } from "../dist/blood-vortex.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -78,6 +80,59 @@ test("WASM runtime instantiates and exports version 1 with zone-map ABI", async 
   assert.equal(runtime.version(), 1);
   assert.equal(typeof runtime.exports.vb_plan_col_zones, "function");
   assert.equal(typeof runtime.exports.vb_decode_zone_map, "function");
+});
+
+test("parseVortexRequiredTailBytes and openHttpVortexRangeReader auto-grow prefix when footer exceeds initial tail hint", async (t) => {
+  assert.equal(parseVortexRequiredTailBytes(new Uint8Array(4), 4), null);
+  assert.equal(parseVortexRequiredTailBytes(new Uint8Array(16), 16), null);
+
+  const filePath = "/tmp/vortex-canary-v22.vortex";
+  if (!fs.existsSync(filePath)) {
+    t.skip("optional /tmp/vortex-canary-v22.vortex fixture not present");
+    return;
+  }
+  const fileBuf = new Uint8Array(fs.readFileSync(filePath));
+  const tinyTail = fileBuf.subarray(fileBuf.byteLength - 512);
+  const reqTail = parseVortexRequiredTailBytes(tinyTail, fileBuf.byteLength);
+  assert.ok(reqTail !== null && reqTail > 512 && reqTail < fileBuf.byteLength);
+
+  const seenRanges = [];
+  const mockFetch = async (_input, init) => {
+    const h = new Headers(init?.headers);
+    const range = h.get("Range") ?? "";
+    seenRanges.push(range);
+    if (range.startsWith("bytes=-")) {
+      const want = Math.min(Number(range.slice(7)), fileBuf.byteLength);
+      const s = fileBuf.byteLength - want;
+      return new Response(fileBuf.subarray(s), {
+        status: 206,
+        headers: {
+          ETag: '"etag-grow"',
+          "Content-Range": `bytes ${s}-${fileBuf.byteLength - 1}/${fileBuf.byteLength}`,
+        },
+      });
+    }
+    const m = /^bytes=(\d+)-(\d+)$/u.exec(range);
+    assert.ok(m);
+    const s = Number(m[1]);
+    const e = Number(m[2]);
+    assert.equal(h.get("If-Match"), '"etag-grow"');
+    return new Response(fileBuf.subarray(s, e + 1), {
+      status: 206,
+      headers: {
+        ETag: '"etag-grow"',
+        "Content-Range": `bytes ${s}-${e}/${fileBuf.byteLength}`,
+      },
+    });
+  };
+
+  const opened = await openHttpVortexRangeReader("https://example.test/v22.vortex", mockFetch, 512);
+  assert.equal(opened.tail.byteLength, reqTail);
+  assert.equal(seenRanges.length, 2);
+  const runtime = await BloodVortexRuntime.instantiate(wasmBytes);
+  const meta = runtime.inspectTail(opened.tail, opened.reader.byteLength);
+  assert.equal(meta.rows, 88);
+  assert.equal(meta.columns.length, 63);
 });
 
 test("E2E WASM: hardening_default.vortex (ALP patches, bitpacked patches, ALPRD patches)", async (t) => {
