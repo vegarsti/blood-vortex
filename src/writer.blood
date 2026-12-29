@@ -651,12 +651,18 @@ priv fn bits_needed_u64(v: u64) -> u64 {
     bw
 }
 
-priv fn pack_fl_i64_deltas(values: [i64], valid: [u8], min_u: u64, bit_width: u64) -> Vec<u8> {
+priv fn pack_fl_i64_deltas_masked(
+    values: [i64],
+    valid: [u8],
+    min_u: u64,
+    bit_width: u64,
+) -> Vec<u8> {
     let n = values.len()
     let num_blocks = (n + 1023) / 1024
     let block_words = 16 * bit_width
     let out = std.bytes.Bytes.with_capacity(num_blocks * block_words * 8)
     let words = Vec.filled<u64>(block_words, 0u64)
+    let limit: u64 = if bit_width >= 64 { 0xFFFF_FFFF_FFFF_FFFF } else { (1u64 << bit_width) - 1 }
 
     for b in 0..num_blocks {
         let base = b * 1024
@@ -665,7 +671,8 @@ priv fn pack_fl_i64_deltas(values: [i64], valid: [u8], min_u: u64, bit_width: u6
             for row in 0..64u64 {
                 let idx = base + fl_index_w(row, lane)
                 let delta: u64 = if idx < n && (valid.is_empty() || valid[idx] != 0u8) {
-                    wrap_sub_u64(values[idx].to_u64(), min_u)
+                    let d = wrap_sub_u64(values[idx].to_u64(), min_u)
+                    if d <= limit { d } else { 0u64 }
                 } else {
                     0u64
                 }
@@ -686,6 +693,132 @@ priv fn pack_fl_i64_deltas(values: [i64], valid: [u8], min_u: u64, bit_width: u6
         }
     }
     std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pack_fl_u8_codes(codes: [u32], bit_width: u64) -> Vec<u8> {
+    let n = codes.len()
+    let num_blocks = (n + 1023) / 1024
+    let block_bytes = 128 * bit_width
+    let out = Vec.filled<u8>(num_blocks * block_bytes, 0u8)
+
+    for b in 0..num_blocks {
+        let base = b * 1024
+        let out_base = b * block_bytes
+        for lane in 0..128u64 {
+            for row in 0..8u64 {
+                let idx = base + fl_index_w(row, lane)
+                let val: u64 = if idx < n && codes[idx] != 0u32 {
+                    (codes[idx] - 1u32).to_u64()
+                } else {
+                    0u64
+                }
+                let bit_pos = row * bit_width
+                let w_idx = bit_pos / 8
+                let b_off = bit_pos % 8
+                let slot = out_base + w_idx * 128 + lane
+                out[slot] = out[slot] | ((val << b_off) & 0xFF).to_u8()
+                if b_off + bit_width > 8 {
+                    let lo_bits = 8 - b_off
+                    let slot1 = out_base + (w_idx + 1) * 128 + lane
+                    out[slot1] = out[slot1] | ((val >> lo_bits) & 0xFF).to_u8()
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn pack_fl_u16_codes(codes: [u32], bit_width: u64) -> Vec<u8> {
+    let n = codes.len()
+    let num_blocks = (n + 1023) / 1024
+    let block_words = 64 * bit_width
+    let out = std.bytes.Bytes.with_capacity(num_blocks * block_words * 2)
+    let words = Vec.filled<u16>(block_words, 0u16)
+
+    for b in 0..num_blocks {
+        let base = b * 1024
+        for wi in 0..block_words { words[wi] = 0u16 }
+        for lane in 0..64u64 {
+            for row in 0..16u64 {
+                let idx = base + fl_index_w(row, lane)
+                let val: u64 = if idx < n && codes[idx] != 0u32 {
+                    (codes[idx] - 1u32).to_u64()
+                } else {
+                    0u64
+                }
+                let bit_pos = row * bit_width
+                let w_idx = bit_pos / 16
+                let b_off = bit_pos % 16
+                let slot = w_idx * 64 + lane
+                words[slot] = words[slot] | ((val << b_off) & 0xFFFF).to_u16()
+                if b_off + bit_width > 16 {
+                    let lo_bits = 16 - b_off
+                    let slot1 = (w_idx + 1) * 64 + lane
+                    words[slot1] = words[slot1] | ((val >> lo_bits) & 0xFFFF).to_u16()
+                }
+            }
+        }
+        for wi in 0..block_words {
+            out.push_u16_le(words[wi])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_bitpacked_patches_meta(patch_len: u64, indices_pt: u64) -> Vec<u8> {
+    let pm = std.bytes.Bytes.new()
+    blood_vortex.fb_write.proto_push_tag(mut pm, 1, 0)
+    blood_vortex.fb_write.proto_push_varint(mut pm, patch_len)
+    blood_vortex.fb_write.proto_push_tag(mut pm, 3, 0)
+    blood_vortex.fb_write.proto_push_varint(mut pm, indices_pt)
+    std.bytes.Bytes.into_vec(move pm)
+}
+
+priv fn encode_i64_for_bitpack_plain(
+    mut w: VortexWriter,
+    values: [i64],
+    valid: [u8],
+    min_val: i64,
+    bw: u64,
+    mut bufs: Vec<SerBuf>,
+) -> SerNode {
+    let n = values.len()
+    let packed_bytes = ((n + 1023) / 1024) * 128 * bw
+    if n >= 64 && bw >= 1 && bw <= 56 && packed_bytes + 64 < n * 8 {
+        let bp_enc = w.intern_array_spec("fastlanes.bitpacked")
+        let packed = pack_fl_i64_deltas_masked(values, valid, min_val.to_u64(), bw)
+        let bidx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: move packed, align_exp: 3 })
+        let children = make_validity_child_u8(mut w, valid, mut bufs)
+        let bpm = std.bytes.Bytes.new()
+        blood_vortex.fb_write.proto_push_tag(mut bpm, 1, 0)
+        blood_vortex.fb_write.proto_push_varint(mut bpm, bw)
+        let bp_node = SerNode {
+            encoding: bp_enc,
+            metadata: std.bytes.Bytes.into_vec(move bpm),
+            children: move children,
+            buffer_indices: [bidx],
+        }
+        if min_val != 0 {
+            let for_enc = w.intern_array_spec("fastlanes.for")
+            SerNode {
+                encoding: for_enc,
+                metadata: blood_vortex.fb_write.encode_scalar_i64(min_val),
+                children: [move bp_node],
+                buffer_indices: [],
+            }
+        } else {
+            move bp_node
+        }
+    } else {
+        let prim_enc = w.intern_array_spec("vortex.primitive")
+        let raw = std.bytes.Bytes.with_capacity(n * 8)
+        for v in values { raw.push_u64_le(v.to_u64()) }
+        let bidx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move raw), align_exp: 3 })
+        let children = make_validity_child_u8(mut w, valid, mut bufs)
+        SerNode { encoding: prim_enc, metadata: [], children: move children, buffer_indices: [bidx] }
+    }
 }
 
 priv fn encode_runend_ends_node(
@@ -856,64 +989,198 @@ priv fn encode_i64_packed_node(
         bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move raw), align_exp: 1 })
         let children = make_validity_child_u8(mut w, valid, mut bufs)
         SerNode { encoding: prim_enc, metadata: [], children: move children, buffer_indices: [bidx] }
-    } else if n >= 16 && runs * 3 < n {
-        // RLE (`vortex.runend`, including nullable runs!) for sorted / repeated / block-null columns
-        let runend_enc = w.intern_array_spec("vortex.runend")
-        let prim_enc = w.intern_array_spec("vortex.primitive")
-        let ends: Vec<u64> = Vec.with_capacity(runs)
-        let rvals = std.bytes.Bytes.with_capacity(runs * 8)
-        let rvalid: Vec<u8> = if has_null { Vec.with_capacity(runs) } else { [] }
-        let cur_ok = valid.is_empty() || valid[0] != 0u8
-        let cur_v = if cur_ok { values[0] } else { 0i64 }
-        for i in 1..n {
-            let ok = valid.is_empty() || valid[i] != 0u8
-            let v = if ok { values[i] } else { 0i64 }
-            if ok != cur_ok || (ok && v != cur_v) {
-                ends.push(i)
-                rvals.push_u64_le(cur_v.to_u64())
-                if has_null { rvalid.push(if cur_ok { 1u8 } else { 0u8 }) }
-                cur_ok = ok
-                cur_v = v
+    } else {
+        // Compute exact byte costs for:
+        //   0 = raw primitive, 1 = vortex.runend (with bitpacked run values),
+        //   2 = fastlanes.for + fastlanes.bitpacked (with optimal outlier patches),
+        //   3 = vortex.sparse(fill = min_val) when non-null and dominated by min_val
+        let span = wrap_sub_u64(max_val.to_u64(), min_val.to_u64())
+        let max_bw = bits_needed_u64(span)
+        let valid_bytes: u64 = if has_null { (n + 7) / 8 + 32 } else { 0 }
+        let idx_w: u64 = if n <= 65_535 { 2 } else { 4 }
+
+        let raw_cost = n * 8 + valid_bytes
+
+        // Histogram of delta bit widths for optimal exception-patched FastLanes BitPacking
+        let bit_hist = Vec.filled<u64>(65, 0u64)
+        for i in 0..n {
+            if valid.is_empty() || valid[i] != 0u8 {
+                let d = wrap_sub_u64(values[i].to_u64(), min_val.to_u64())
+                let b = bits_needed_u64(d)
+                bit_hist[b] = bit_hist[b] + 1
             }
         }
-        ends.push(n)
-        rvals.push_u64_le(cur_v.to_u64())
-        if has_null { rvalid.push(if cur_ok { 1u8 } else { 0u8 }) }
-        let (ends_node, ends_pt) = encode_runend_ends_node(mut w, ends.view_of(), n, mut bufs)
-        let vbidx = bufs.len().to_u16()
-        bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move rvals), align_exp: 3 })
-        let val_children = make_validity_child_u8(mut w, rvalid.view_of(), mut bufs)
-        let vals_node = SerNode {
-            encoding: prim_enc,
-            metadata: [],
-            children: move val_children,
-            buffer_indices: [vbidx],
+
+        let num_blocks = (n + 1023) / 1024
+        let best_bp_bw = max_bw
+        let best_bp_exc: u64 = 0
+        let best_bp_cost: u64 = 0x7FFF_FFFF_FFFF_FFFF
+        if n >= 64 {
+            let exc_above: u64 = 0
+            let bw_scan = max_bw
+            while bw_scan >= 1 {
+                if bw_scan <= 56 {
+                    // Only allow patches when exception count is small (< 25% of rows)
+                    if exc_above == 0 || exc_above * 4 < n {
+                        let packed_b = num_blocks * 128 * bw_scan
+                        let patch_b = if exc_above > 0 { exc_above * (idx_w + 8) + 96 } else { 0 }
+                        let cost = packed_b + patch_b + valid_bytes + 48
+                        if cost < best_bp_cost {
+                            best_bp_cost = cost
+                            best_bp_bw = bw_scan
+                            best_bp_exc = exc_above
+                        }
+                    }
+                }
+                exc_above = exc_above + bit_hist[bw_scan]
+                bw_scan = bw_scan - 1
+            }
         }
-        let rm = std.bytes.Bytes.new()
-        blood_vortex.fb_write.proto_push_tag(mut rm, 1, 0)
-        blood_vortex.fb_write.proto_push_varint(mut rm, ends_pt)
-        blood_vortex.fb_write.proto_push_tag(mut rm, 2, 0)
-        blood_vortex.fb_write.proto_push_varint(mut rm, ends.len())
-        SerNode {
-            encoding: runend_enc,
-            metadata: std.bytes.Bytes.into_vec(move rm),
-            children: [move ends_node, move vals_node],
-            buffer_indices: [],
+
+        // Sparse fill = min_val (non-null only; huge win when e.g. 95% of sample_count == 1)
+        let sparse_exc = n_valid - bit_hist[0]
+        let sparse_cost: u64 = if !has_null && n >= 64 && sparse_exc > 0 && sparse_exc * 4 < n {
+            sparse_exc * (idx_w + 8) + 96
+        } else {
+            0x7FFF_FFFF_FFFF_FFFF
         }
-    } else {
-        // Frame-of-Reference + FastLanes BitPacking when it saves space over raw 8B/row
-        let span = wrap_sub_u64(max_val.to_u64(), min_val.to_u64())
-        let bw = bits_needed_u64(span)
-        let packed_bytes = ((n + 1023) / 1024) * 128 * bw
-        if n >= 64 && bw >= 1 && bw <= 56 && packed_bytes + 64 < n * 8 {
+
+        // Run-end cost (with FOR+bitpacked run values when runs >= 64)
+        let runend_cost: u64 = if n >= 16 && runs < n {
+            let rvals_est: u64 = if runs >= 64 && max_bw >= 1 && max_bw <= 56 {
+                let rpb = ((runs + 1023) / 1024) * 128 * max_bw + 64
+                if rpb < runs * 8 { rpb } else { runs * 8 }
+            } else {
+                runs * 8
+            }
+            let rval_valid: u64 = if has_null { (runs + 7) / 8 + 32 } else { 0 }
+            runs * idx_w + rvals_est + rval_valid + 64
+        } else {
+            0x7FFF_FFFF_FFFF_FFFF
+        }
+
+        // Choose lowest-cost encoding
+        let mode: u64 = 0 // 0=raw, 1=runend, 2=bitpacked, 3=sparse_min
+        let best_cost = raw_cost
+        if runend_cost < best_cost {
+            best_cost = runend_cost
+            mode = 1
+        }
+        if best_bp_cost < best_cost {
+            best_cost = best_bp_cost
+            mode = 2
+        }
+        if sparse_cost < best_cost {
+            mode = 3
+        }
+
+        if mode == 3 {
+            let sparse_enc = w.intern_array_spec("vortex.sparse")
+            let p_indices: Vec<u64> = Vec.with_capacity(sparse_exc)
+            let p_vals: Vec<i64> = Vec.with_capacity(sparse_exc)
+            for i in 0..n {
+                if values[i] != min_val {
+                    p_indices.push(i)
+                    p_vals.push(values[i])
+                }
+            }
+            let fill_bidx = bufs.len().to_u16()
+            bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_i64(min_val), align_exp: 0 })
+            let (idx_node, idx_pt) = encode_sparse_indices_node(mut w, p_indices.view_of(), n, mut bufs)
+            let vals_node = encode_i64_packed_node(mut w, .Int64, p_vals.view_of(), [], mut bufs)
+            SerNode {
+                encoding: sparse_enc,
+                metadata: build_sparse_patches_meta(sparse_exc, idx_pt),
+                children: [move idx_node, move vals_node],
+                buffer_indices: [fill_bidx],
+            }
+        } else if mode == 1 {
+            // RLE (`vortex.runend`, including nullable runs + bitpacked run values!)
+            let runend_enc = w.intern_array_spec("vortex.runend")
+            let ends: Vec<u64> = Vec.with_capacity(runs)
+            let rvals: Vec<i64> = Vec.with_capacity(runs)
+            let rvalid: Vec<u8> = if has_null { Vec.with_capacity(runs) } else { [] }
+            let cur_ok = valid.is_empty() || valid[0] != 0u8
+            let cur_v = if cur_ok { values[0] } else { 0i64 }
+            for i in 1..n {
+                let ok = valid.is_empty() || valid[i] != 0u8
+                let v = if ok { values[i] } else { 0i64 }
+                if ok != cur_ok || (ok && v != cur_v) {
+                    ends.push(i)
+                    rvals.push(cur_v)
+                    if has_null { rvalid.push(if cur_ok { 1u8 } else { 0u8 }) }
+                    cur_ok = ok
+                    cur_v = v
+                }
+            }
+            ends.push(n)
+            rvals.push(cur_v)
+            if has_null { rvalid.push(if cur_ok { 1u8 } else { 0u8 }) }
+            let (ends_node, ends_pt) = encode_runend_ends_node(mut w, ends.view_of(), n, mut bufs)
+            let vals_node = encode_i64_for_bitpack_plain(
+                mut w, rvals.view_of(), rvalid.view_of(), min_val, max_bw, mut bufs,
+            )
+            let rm = std.bytes.Bytes.new()
+            blood_vortex.fb_write.proto_push_tag(mut rm, 1, 0)
+            blood_vortex.fb_write.proto_push_varint(mut rm, ends_pt)
+            blood_vortex.fb_write.proto_push_tag(mut rm, 2, 0)
+            blood_vortex.fb_write.proto_push_varint(mut rm, ends.len())
+            SerNode {
+                encoding: runend_enc,
+                metadata: std.bytes.Bytes.into_vec(move rm),
+                children: [move ends_node, move vals_node],
+                buffer_indices: [],
+            }
+        } else if mode == 2 {
+            // Frame-of-Reference + FastLanes BitPacking (with optional exception patches!)
             let bp_enc = w.intern_array_spec("fastlanes.bitpacked")
-            let packed = pack_fl_i64_deltas(values, valid, min_val.to_u64(), bw)
+            let packed = pack_fl_i64_deltas_masked(values, valid, min_val.to_u64(), best_bp_bw)
             let bidx = bufs.len().to_u16()
             bufs.push(SerBuf { bytes: move packed, align_exp: 3 })
-            let children = make_validity_child_u8(mut w, valid, mut bufs)
+
             let bpm = std.bytes.Bytes.new()
             blood_vortex.fb_write.proto_push_tag(mut bpm, 1, 0)
-            blood_vortex.fb_write.proto_push_varint(mut bpm, bw)
+            blood_vortex.fb_write.proto_push_varint(mut bpm, best_bp_bw)
+
+            let children: Vec<SerNode> = []
+            if best_bp_exc > 0 {
+                let limit: u64 = (1u64 << best_bp_bw) - 1
+                let p_indices: Vec<u64> = Vec.with_capacity(best_bp_exc)
+                let p_deltas: Vec<i64> = Vec.with_capacity(best_bp_exc)
+                let p_min: i64 = 0
+                let p_max: i64 = 0
+                for i in 0..n {
+                    if valid.is_empty() || valid[i] != 0u8 {
+                        let d = wrap_sub_u64(values[i].to_u64(), min_val.to_u64())
+                        if d > limit {
+                            let di = d.to_i64()
+                            if p_indices.is_empty() {
+                                p_min = di
+                                p_max = di
+                            } else {
+                                if di < p_min { p_min = di }
+                                if di > p_max { p_max = di }
+                            }
+                            p_indices.push(i)
+                            p_deltas.push(di)
+                        }
+                    }
+                }
+                let (idx_node, idx_pt) = encode_sparse_indices_node(mut w, p_indices.view_of(), n, mut bufs)
+                let p_bw = bits_needed_u64(wrap_sub_u64(p_max.to_u64(), p_min.to_u64()))
+                let pval_node = encode_i64_for_bitpack_plain(
+                    mut w, p_deltas.view_of(), [], p_min, p_bw, mut bufs,
+                )
+                let pm_vec = build_bitpacked_patches_meta(p_indices.len(), idx_pt)
+                blood_vortex.fb_write.proto_push_tag(mut bpm, 3, 2)
+                blood_vortex.fb_write.proto_push_varint(mut bpm, pm_vec.len())
+                bpm.push_bytes(pm_vec)
+                children.push(move idx_node)
+                children.push(move pval_node)
+            }
+            let val_children = make_validity_child_u8(mut w, valid, mut bufs)
+            for vc in move val_children { children.push(move vc) }
+
             let bp_node = SerNode {
                 encoding: bp_enc,
                 metadata: std.bytes.Bytes.into_vec(move bpm),
@@ -1106,56 +1373,132 @@ priv fn encode_dict_codes_node(
 ) -> SerNode {
     let n = codes.len()
     let prim_enc = w.intern_array_spec("vortex.primitive")
+    let code_w: u64 = if use_u8 { 1 } else { 2 }
+    let max_bits: u64 = if use_u8 { 8 } else { 16 }
 
-    if n >= 16 {
-        let runs: u64 = 1
+    let runs: u64 = if n > 0 { 1 } else { 0 }
+    let max_code: u64 = 0
+    if n > 0 {
         let prev = codes[0]
+        if prev > 0u32 { max_code = (prev - 1u32).to_u64() }
         for i in 1..n {
-            if codes[i] != prev {
+            let c = codes[i]
+            if c != prev {
                 runs += 1
-                prev = codes[i]
+                prev = c
+            }
+            if c > 0u32 {
+                let z = (c - 1u32).to_u64()
+                if z > max_code { max_code = z }
             }
         }
-        if runs * 3 < n {
-            let runend_enc = w.intern_array_spec("vortex.runend")
-            let ends: Vec<u64> = Vec.with_capacity(runs)
-            let rvals = std.bytes.Bytes.with_capacity(if use_u8 { runs } else { runs * 2 })
-            let rvalid: Vec<u8> = if has_null { Vec.with_capacity(runs) } else { [] }
-            let cur = codes[0]
-            for i in 1..n {
-                if codes[i] != cur {
-                    ends.push(i)
-                    let zb = if cur == 0u32 { 0u32 } else { cur - 1u32 }
-                    if use_u8 { rvals.push_byte(zb.to_u8()) } else { rvals.push_u16_le(zb.to_u16()) }
-                    if has_null { rvalid.push(if cur == 0u32 { 0u8 } else { 1u8 }) }
-                    cur = codes[i]
-                }
+    }
+
+    let bw = bits_needed_u64(max_code)
+    let raw_cost = n * code_w
+    let ends_w: u64 = if n <= 65_535 { 2 } else { 4 }
+    let bp_cost: u64 = if n >= 64 && bw >= 1 && bw < max_bits {
+        ((n + 1023) / 1024) * 128 * bw + 32
+    } else {
+        0x7FFF_FFFF_FFFF_FFFF
+    }
+    let runend_cost: u64 = if n >= 16 && runs < n {
+        let rval_bp: u64 = if runs >= 64 && bw >= 1 && bw < max_bits {
+            let est = ((runs + 1023) / 1024) * 128 * bw + 32
+            if est < runs * code_w { est } else { runs * code_w }
+        } else {
+            runs * code_w
+        }
+        runs * ends_w + rval_bp + 64
+    } else {
+        0x7FFF_FFFF_FFFF_FFFF
+    }
+
+    if runend_cost < bp_cost && runend_cost < raw_cost {
+        let runend_enc = w.intern_array_spec("vortex.runend")
+        let ends: Vec<u64> = Vec.with_capacity(runs)
+        let rcodes: Vec<u32> = Vec.with_capacity(runs)
+        let rvalid: Vec<u8> = if has_null { Vec.with_capacity(runs) } else { [] }
+        let cur = codes[0]
+        for i in 1..n {
+            if codes[i] != cur {
+                ends.push(i)
+                rcodes.push(cur)
+                if has_null { rvalid.push(if cur == 0u32 { 0u8 } else { 1u8 }) }
+                cur = codes[i]
             }
-            ends.push(n)
-            let zb_last = if cur == 0u32 { 0u32 } else { cur - 1u32 }
-            if use_u8 { rvals.push_byte(zb_last.to_u8()) } else { rvals.push_u16_le(zb_last.to_u16()) }
-            if has_null { rvalid.push(if cur == 0u32 { 0u8 } else { 1u8 }) }
-            let (ends_node, ends_pt) = encode_runend_ends_node(mut w, ends.view_of(), n, mut bufs)
+        }
+        ends.push(n)
+        rcodes.push(cur)
+        if has_null { rvalid.push(if cur == 0u32 { 0u8 } else { 1u8 }) }
+        let (ends_node, ends_pt) = encode_runend_ends_node(mut w, ends.view_of(), n, mut bufs)
+        let r_bp_bytes = ((runs + 1023) / 1024) * 128 * bw
+        let vals_node = if runs >= 64 && bw >= 1 && bw < max_bits && r_bp_bytes + 32 < runs * code_w {
+            let bp_enc = w.intern_array_spec("fastlanes.bitpacked")
+            let packed = if use_u8 {
+                pack_fl_u8_codes(rcodes.view_of(), bw)
+            } else {
+                pack_fl_u16_codes(rcodes.view_of(), bw)
+            }
+            let vbidx = bufs.len().to_u16()
+            bufs.push(SerBuf { bytes: move packed, align_exp: if use_u8 { 0 } else { 1 } })
+            let val_children = make_validity_child_u8(mut w, rvalid.view_of(), mut bufs)
+            let bpm = std.bytes.Bytes.new()
+            blood_vortex.fb_write.proto_push_tag(mut bpm, 1, 0)
+            blood_vortex.fb_write.proto_push_varint(mut bpm, bw)
+            SerNode {
+                encoding: bp_enc,
+                metadata: std.bytes.Bytes.into_vec(move bpm),
+                children: move val_children,
+                buffer_indices: [vbidx],
+            }
+        } else {
+            let rvals = std.bytes.Bytes.with_capacity(runs * code_w)
+            for c in rcodes {
+                let zb = if c == 0u32 { 0u32 } else { c - 1u32 }
+                if use_u8 { rvals.push_byte(zb.to_u8()) } else { rvals.push_u16_le(zb.to_u16()) }
+            }
             let vbidx = bufs.len().to_u16()
             bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move rvals), align_exp: if use_u8 { 0 } else { 1 } })
             let val_children = make_validity_child_u8(mut w, rvalid.view_of(), mut bufs)
-            let vals_node = SerNode {
+            SerNode {
                 encoding: prim_enc,
                 metadata: [],
                 children: move val_children,
                 buffer_indices: [vbidx],
             }
-            let rm = std.bytes.Bytes.new()
-            blood_vortex.fb_write.proto_push_tag(mut rm, 1, 0)
-            blood_vortex.fb_write.proto_push_varint(mut rm, ends_pt)
-            blood_vortex.fb_write.proto_push_tag(mut rm, 2, 0)
-            blood_vortex.fb_write.proto_push_varint(mut rm, ends.len())
-            return SerNode {
-                encoding: runend_enc,
-                metadata: std.bytes.Bytes.into_vec(move rm),
-                children: [move ends_node, move vals_node],
-                buffer_indices: [],
-            }
+        }
+        let rm = std.bytes.Bytes.new()
+        blood_vortex.fb_write.proto_push_tag(mut rm, 1, 0)
+        blood_vortex.fb_write.proto_push_varint(mut rm, ends_pt)
+        blood_vortex.fb_write.proto_push_tag(mut rm, 2, 0)
+        blood_vortex.fb_write.proto_push_varint(mut rm, ends.len())
+        return SerNode {
+            encoding: runend_enc,
+            metadata: std.bytes.Bytes.into_vec(move rm),
+            children: [move ends_node, move vals_node],
+            buffer_indices: [],
+        }
+    }
+
+    if bp_cost < raw_cost {
+        let bp_enc = w.intern_array_spec("fastlanes.bitpacked")
+        let packed = if use_u8 {
+            pack_fl_u8_codes(codes, bw)
+        } else {
+            pack_fl_u16_codes(codes, bw)
+        }
+        let c_bidx = bufs.len().to_u16()
+        bufs.push(SerBuf { bytes: move packed, align_exp: if use_u8 { 0 } else { 1 } })
+        let code_children = make_validity_child_u8(mut w, valid, mut bufs)
+        let bpm = std.bytes.Bytes.new()
+        blood_vortex.fb_write.proto_push_tag(mut bpm, 1, 0)
+        blood_vortex.fb_write.proto_push_varint(mut bpm, bw)
+        return SerNode {
+            encoding: bp_enc,
+            metadata: std.bytes.Bytes.into_vec(move bpm),
+            children: move code_children,
+            buffer_indices: [c_bidx],
         }
     }
 
@@ -1260,7 +1603,11 @@ priv fn encode_utf8_dict_node(
         []
     }
 
-    if dict_count > 0 && dict_count <= 65_535 && dict_count * 2 < n {
+    let avg_dict_str_len = if dict_count > 0 { dict_data.len() / dict_count } else { 0u64 }
+    let use_dict = dict_count > 0
+        && dict_count <= 65_535
+        && (dict_count * 2 < n || (avg_dict_str_len >= 20 && dict_count * 10 < n * 8))
+    if use_dict {
         let dict_enc = w.intern_array_spec("vortex.dict")
         let use_u8 = dict_count <= 256
         let codes_node = encode_dict_codes_node(mut w, codes, use_u8, has_null, valid.view_of(), mut bufs)
@@ -2492,4 +2839,122 @@ test "vortex.zoned zones_0 emission prunes row_kind, bucket_start, and nullable 
     // Prune impossible row_kind == "session_hour" -> EMPTY!
     let r_none = blood_vortex.zones.prune_zone_table(rk_zt[0], .Eq { col: "row_kind", val: .Str("session_hour") })
     assert r_none.is_empty()
+}
+
+test "writer outlier patches, sparse fill, and bitpacked u8/u16 dict codes round-trip" {
+    let n: u64 = 4096
+    let schema: Vec<ColumnSpec> = [
+        ColumnSpec { name: "latency_ms", kind: .Int64, nullable: false },
+        ColumnSpec { name: "sample_count", kind: .Int64, nullable: false },
+        ColumnSpec { name: "nullable_cost", kind: .Int64, nullable: true },
+        ColumnSpec { name: "model_u8", kind: .Utf8, nullable: false },
+        ColumnSpec { name: "session_u16", kind: .Utf8, nullable: true },
+    ]
+    let w = VortexWriter.new(move schema)
+
+    // 1. latency_ms: 99.5% in [100..250] (8 bits), 20 outliers up to 5_000_000 (23 bits) -> FOR + bitpacked + patches!
+    let lat: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if (i % 200) == 17 {
+            lat.push(5_000_000i64 + i.to_i64())
+        } else {
+            lat.push(100i64 + ((i * 37) % 150).to_i64())
+        }
+    }
+
+    // 2. sample_count: 96% == 1, 4% == 2..15 -> sparse(fill = 1)!
+    let sc: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if (i % 25) == 3 {
+            sc.push(2i64 + (i % 14).to_i64())
+        } else {
+            sc.push(1i64)
+        }
+    }
+
+    // 3. nullable_cost: scattered nulls + outliers -> nullable FOR + bitpacked + patches + validity!
+    let cost: Vec<i64> = Vec.with_capacity(n)
+    let cost_v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        if (i % 19) == 0 {
+            cost.push(0i64)
+            cost_v.push(0u8)
+        } else if (i % 300) == 5 {
+            cost.push(999_999_999i64)
+            cost_v.push(1u8)
+        } else {
+            cost.push(50i64 + ((i * 13) % 200).to_i64())
+            cost_v.push(1u8)
+        }
+    }
+
+    // 4. model_u8: 12 unique models, non-sorted -> bitpacked u8 dict codes (4 bits/row instead of 8!)
+    let m_data = std.bytes.Bytes.new()
+    let m_offs: Vec<u64> = [0u64]
+    for k in 0..12u64 {
+        m_data.push_str("model_${k}")
+        m_offs.push(m_data.len())
+    }
+    let m_codes: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        m_codes.push((((i * 7) % 12) + 1).to_u32())
+    }
+
+    // 5. session_u16: 400 unique sessions, nullable, non-sorted -> bitpacked u16 dict codes (9 bits/row instead of 16!)
+    let s_data = std.bytes.Bytes.new()
+    let s_offs: Vec<u64> = [0u64]
+    for k in 0..400u64 {
+        s_data.push_str("sess_${k}_0123456789abcdef")
+        s_offs.push(s_data.len())
+    }
+    let s_codes: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        if (i % 23) == 0 {
+            s_codes.push(0u32)
+        } else {
+            s_codes.push((((i * 13) % 400) + 1).to_u32())
+        }
+    }
+
+    w.write_col_i64_packed(0, lat.view_of(), [])?
+    w.write_col_i64_packed(1, sc.view_of(), [])?
+    w.write_col_i64_packed(2, cost.view_of(), cost_v.view_of())?
+    w.write_col_utf8_dict(3, m_data.view_of(), m_offs.view_of(), m_codes.view_of())?
+    w.write_col_utf8_dict(4, s_data.view_of(), s_offs.view_of(), s_codes.view_of())?
+    w.commit_chunk(n)?
+
+    let bytes = w.finish([])
+    let meta = blood_vortex.format.parse_vortex_meta(bytes.view_of())?
+    // Verify huge compression: raw 5 columns for 4096 rows would be >200 KB; compressed must be <25 KB!
+    assert bytes.len() < 25_000
+
+    let tbl = blood_vortex.decode.read_table(bytes.view_of())?
+    assert tbl.row_count == n
+
+    let blood_vortex.decode.ColumnData.Int64 { values: lat_out, .. } = tbl.columns[0] else { assert false; return }
+    let blood_vortex.decode.ColumnData.Int64 { values: sc_out, .. } = tbl.columns[1] else { assert false; return }
+    let blood_vortex.decode.ColumnData.Int64 { values: c_out, valid: cv_out } = tbl.columns[2] else { assert false; return }
+    let blood_vortex.decode.ColumnData.Str { values: m_out, .. } = tbl.columns[3] else { assert false; return }
+    let blood_vortex.decode.ColumnData.Str { values: s_out, valid: sv_out } = tbl.columns[4] else { assert false; return }
+
+    for i in 0..n {
+        assert lat_out[i] == lat[i]
+        assert sc_out[i] == sc[i]
+        if cost_v[i] == 0u8 {
+            assert !cv_out[i]
+        } else {
+            assert cv_out[i]
+            assert c_out[i] == cost[i]
+        }
+        let mk = (i * 7) % 12
+        assert m_out[i] == "model_${mk}"
+        if (i % 23) == 0 {
+            assert !sv_out[i]
+        } else {
+            assert sv_out[i]
+            let sk = (i * 13) % 400
+            assert s_out[i] == "sess_${sk}_0123456789abcdef"
+        }
+    }
+    assert meta.version == 1
 }
