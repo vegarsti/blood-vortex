@@ -91,8 +91,9 @@ blood check
 blood lint
 blood test
 
-# Build freestanding WebAssembly module
-blood build blood_vortex --release --target wasm32-unknown-unknown --emit cdylib -o blood-vortex.wasm
+# Build freestanding WebAssembly module + TypeScript wrapper
+npm run build
+# Outputs: dist/blood-vortex.wasm, dist/blood-vortex.js, dist/blood-vortex.d.ts
 ```
 
 ## TypeScript / Browser usage
@@ -102,9 +103,10 @@ import {
   BloodVortexRuntime,
   CoalescingRangeReader,
   openHttpVortexRangeReader,
-} from "./js/blood-vortex";
+} from "blood-vortex";
+import wasmUrl from "blood-vortex/wasm?url";
 
-const wasmBytes = await fetch("/blood-vortex.wasm").then((r) => r.arrayBuffer());
+const wasmBytes = await fetch(wasmUrl).then((r) => r.arrayBuffer());
 const runtime = await BloodVortexRuntime.instantiate(wasmBytes);
 
 const { reader: rawReader, tail } = await openHttpVortexRangeReader(signedVortexUrl);
@@ -112,6 +114,20 @@ const reader = new CoalescingRangeReader(rawReader);
 
 const meta = runtime.inspectTail(tail, reader.byteLength);
 const chunks = await runtime.readI64ColumnRange(reader, tail, 0, 0, 1000);
+```
+
+## Native Blood usage
+
+Add `blood_vortex` as a pinned git dependency in `package.blood`:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_vortex"
+        git: "https://github.com/vegarsti/blood-vortex"
+        rev: "<commit-sha-or-tag>"
+    }
+]
 ```
 
 ## License

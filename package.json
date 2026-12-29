@@ -1,0 +1,32 @@
+{
+  "name": "blood-vortex",
+  "version": "0.1.0",
+  "description": "Standalone Vortex columnar file reader & streaming writer in Blood, compiled to freestanding WebAssembly",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vegarsti/blood-vortex.git"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/blood-vortex.d.ts",
+      "import": "./dist/blood-vortex.js"
+    },
+    "./wasm": "./dist/blood-vortex.wasm"
+  },
+  "files": [
+    "dist/",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build:wasm": "mkdir -p dist && blood build blood_vortex --release --target wasm32-unknown-unknown --emit cdylib -o dist/blood-vortex.wasm",
+    "build:js": "tsc -p tsconfig.json",
+    "build": "npm run build:wasm && npm run build:js",
+    "test": "blood check && blood lint && blood test"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}
