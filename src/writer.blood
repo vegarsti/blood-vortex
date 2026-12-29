@@ -129,6 +129,7 @@ priv fn ZoneAccum.push_bytes(mut z: ZoneAccum, raw: [u8]) {
 pub struct VortexWriter {
     pub schema: Vec<ColumnSpec>
     pub out: std.bytes.Bytes
+    pub flushed_bytes: u64
     pub array_specs: Vec<str>
     pub array_spec_map: Map<str, u16>
     pub layout_specs: Vec<str>
@@ -161,6 +162,7 @@ pub fn VortexWriter.with_zone_len(move schema: Vec<ColumnSpec>, zone_len: u64) -
     VortexWriter {
         schema: move schema,
         out: move out,
+        flushed_bytes: 0,
         array_specs: [],
         array_spec_map: Map.new<str, u16>(),
         layout_specs: [],
@@ -172,6 +174,16 @@ pub fn VortexWriter.with_zone_len(move schema: Vec<ColumnSpec>, zone_len: u64) -
         col_zones: move col_zones,
         zstd_scratch: std.compress.zstd.CompressScratch.new(),
     }
+}
+
+/// Current logical byte offset in the output `.vortex` file (`flushed_bytes + buffered`).
+pub fn VortexWriter.file_offset(w: VortexWriter) -> u64 {
+    w.flushed_bytes + w.out.len()
+}
+
+/// Number of serialized bytes currently buffered in memory awaiting flush.
+pub fn VortexWriter.buffered_bytes(w: VortexWriter) -> u64 {
+    w.out.len()
 }
 
 priv fn VortexWriter.ensure_zones_through(mut w: VortexWriter, col_idx: u64, end_row: u64) {
@@ -363,7 +375,7 @@ priv fn VortexWriter.intern_layout_spec(mut w: VortexWriter, id: str) -> u16 {
 }
 
 priv fn VortexWriter.align_out(mut w: VortexWriter, align: u64) {
-    let rem = w.out.len() % align
+    let rem = w.file_offset() % align
     if rem != 0 {
         for _ in 0..(align - rem) {
             w.out.push_byte(0)
@@ -374,7 +386,7 @@ priv fn VortexWriter.align_out(mut w: VortexWriter, align: u64) {
 priv fn VortexWriter.write_segment(mut w: VortexWriter, bytes: [u8], align_exp: u8) -> u32 {
     let align = 1u64 << align_exp.to_u64()
     w.align_out(align)
-    let offset = w.out.len()
+    let offset = w.file_offset()
     w.out.push_bytes(bytes)
     let seg_id = w.segment_specs.len().to_u32()
     w.segment_specs.push(blood_vortex.format.SegmentSpec {
@@ -392,7 +404,7 @@ priv fn VortexWriter.write_postscript_segment(
 ) -> blood_vortex.format.SegmentSpec {
     let align = 1u64 << align_exp.to_u64()
     w.align_out(align)
-    let offset = w.out.len()
+    let offset = w.file_offset()
     w.out.push_bytes(bytes)
     blood_vortex.format.SegmentSpec {
         offset,
@@ -2583,11 +2595,10 @@ priv fn write_ps_seg_table(
     fb.end_table()
 }
 
-/// Finishes the Vortex v1 file and returns the complete bytes.
-pub fn VortexWriter.finish(
-    move w: VortexWriter,
+priv fn VortexWriter.write_trailer(
+    mut w: VortexWriter,
     kv_meta: Vec<(str, str)>,
-) -> Vec<u8> {
+) {
     let dtype_fb = build_dtype_fb(w.schema)
     let layout_fb = w.build_layout_fb()
     let footer_fb = build_footer_fb(w.array_specs, w.layout_specs, w.segment_specs)
@@ -2637,7 +2648,183 @@ pub fn VortexWriter.finish(
     w.out.push_u16_le(1)
     w.out.push_u16_le(ps_bytes.len().to_u16())
     w.out.push_str("VTXF")
+}
+
+/// Finishes the Vortex v1 file and returns the complete bytes.
+pub fn VortexWriter.finish(
+    move w: VortexWriter,
+    kv_meta: Vec<(str, str)>,
+) -> Vec<u8> {
+    w.write_trailer(kv_meta)
     std.bytes.Bytes.into_vec(move w.out)
+}
+
+/// Flushes all currently buffered segment bytes in `w.out` to `af`, advancing
+/// `w.flushed_bytes` and clearing `w.out` while retaining its buffer capacity.
+pub fn VortexWriter.flush_to_atomic_file(
+    mut w: VortexWriter,
+    af: std.sys.AtomicFile,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = w.out.len()
+    if n > 0 {
+        af.write_all(w.out.view_of())?
+        w.flushed_bytes = w.flushed_bytes + n
+        w.out.clear()
+    }
+    n
+}
+
+/// Writes the remaining Vortex trailer (zones, dtype, layout, footer, postscript,
+/// EOF) to `af`, commits it atomically, and returns the total file size in bytes.
+/// On any write failure before `commit`, aborts `af` and removes the temp file.
+pub fn VortexWriter.finish_to_atomic_file(
+    move w: VortexWriter,
+    kv_meta: Vec<(str, str)>,
+    move af: std.sys.AtomicFile,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.write_trailer(kv_meta)
+    try {
+        let _ = w.flush_to_atomic_file(af)?
+    } catch {
+        err => {
+            af.abort()
+            fail err
+        }
+    }
+    let total_size = w.flushed_bytes
+    af.commit()?
+    total_size
+}
+
+/// Default flush threshold (1 MiB) for `VortexFileWriter`.
+pub const DEFAULT_STREAM_FLUSH_BYTES: u64 = 1_048_576
+
+/// Streaming disk-backed Vortex v1 writer over `std.sys.AtomicFile`.
+///
+/// Each serialized segment is flushed directly to the staging file whenever the
+/// in-memory buffer reaches `flush_threshold` (and unconditionally at every
+/// chunk boundary), keeping only `segment_specs`, `col_chunks`, and tiny
+/// `zones_0` min/max accumulators in RAM. Output bytes are identical to
+/// in-memory `VortexWriter` and are atomically renamed into place on `finish()`.
+pub linear struct VortexFileWriter {
+    pub writer: VortexWriter
+    priv file: std.sys.AtomicFile
+    pub flush_threshold: u64
+}
+
+pub fn VortexFileWriter.create(
+    move schema: Vec<ColumnSpec>,
+    path: str,
+    mode: u32,
+) -> VortexFileWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+    VortexFileWriter.with_options(move schema, DEFAULT_ZONE_LEN, DEFAULT_STREAM_FLUSH_BYTES, path, mode)?
+}
+
+pub fn VortexFileWriter.with_options(
+    move schema: Vec<ColumnSpec>,
+    zone_len: u64,
+    flush_threshold: u64,
+    path: str,
+    mode: u32,
+) -> VortexFileWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+    let af = std.sys.AtomicFile.create(path, mode)?
+    let writer = VortexWriter.with_zone_len(move schema, zone_len)
+    VortexFileWriter {
+        writer: move writer,
+        file: move af,
+        flush_threshold,
+    }
+}
+
+pub fn VortexFileWriter.flush(mut w: VortexFileWriter) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.writer.flush_to_atomic_file(w.file)?
+}
+
+priv fn VortexFileWriter.maybe_flush(mut w: VortexFileWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.writer.out.len() >= w.flush_threshold {
+        let _ = w.writer.flush_to_atomic_file(w.file)?
+    }
+}
+
+pub fn VortexFileWriter.write_col_all_null(
+    mut w: VortexFileWriter,
+    col_idx: u64,
+    count: u64,
+) needs { std.sys.Fs } fails { blood_vortex.fb.ParseError, std.sys.IoError } {
+    w.writer.write_col_all_null(col_idx, count)?
+    w.maybe_flush()?
+}
+
+pub fn VortexFileWriter.write_col_i32_packed(
+    mut w: VortexFileWriter,
+    col_idx: u64,
+    values: [i32],
+    valid: [u8],
+) needs { std.sys.Fs } fails { blood_vortex.fb.ParseError, std.sys.IoError } {
+    w.writer.write_col_i32_packed(col_idx, values, valid)?
+    w.maybe_flush()?
+}
+
+pub fn VortexFileWriter.write_col_i64_packed(
+    mut w: VortexFileWriter,
+    col_idx: u64,
+    values: [i64],
+    valid: [u8],
+) needs { std.sys.Fs } fails { blood_vortex.fb.ParseError, std.sys.IoError } {
+    w.writer.write_col_i64_packed(col_idx, values, valid)?
+    w.maybe_flush()?
+}
+
+pub fn VortexFileWriter.write_col_bool_state(
+    mut w: VortexFileWriter,
+    col_idx: u64,
+    state: [u8],
+) needs { std.sys.Fs } fails { blood_vortex.fb.ParseError, std.sys.IoError } {
+    w.writer.write_col_bool_state(col_idx, state)?
+    w.maybe_flush()?
+}
+
+pub fn VortexFileWriter.write_col_utf8_dict(
+    mut w: VortexFileWriter,
+    col_idx: u64,
+    dict_data: [u8],
+    dict_offsets: [u64],
+    codes: [u32],
+) needs { std.sys.Fs } fails { blood_vortex.fb.ParseError, std.sys.IoError } {
+    w.writer.write_col_utf8_dict(col_idx, dict_data, dict_offsets, codes)?
+    w.maybe_flush()?
+}
+
+pub fn VortexFileWriter.commit_chunk(
+    mut w: VortexFileWriter,
+    rows: u64,
+) needs { std.sys.Fs } fails { blood_vortex.fb.ParseError, std.sys.IoError } {
+    w.writer.commit_chunk(rows)?
+    let _ = w.flush()?
+}
+
+pub fn VortexFileWriter.write_chunk(
+    mut w: VortexFileWriter,
+    columns: Vec<blood_vortex.decode.ColumnData>,
+) needs { std.sys.Fs } fails { blood_vortex.fb.ParseError, std.sys.IoError } {
+    w.writer.write_chunk(columns)?
+    let _ = w.flush()?
+}
+
+/// Finalizes the Vortex v1 file, flushes the trailer, commits the staging file
+/// atomically to its destination path, and returns the total file size in bytes.
+pub fn VortexFileWriter.finish(
+    move w: VortexFileWriter,
+    kv_meta: Vec<(str, str)>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let VortexFileWriter { writer, file, .. } = move w
+    writer.finish_to_atomic_file(kv_meta, move file)?
+}
+
+/// Discards the staging file without publishing anything to the destination path.
+pub fn VortexFileWriter.abort(move w: VortexFileWriter) needs { std.sys.Fs } {
+    let VortexFileWriter { file, .. } = move w
+    file.abort()
 }
 
 test "write and roundtrip vortex file in Blood" {
@@ -2957,4 +3144,139 @@ test "writer outlier patches, sparse fill, and bitpacked u8/u16 dict codes round
         }
     }
     assert meta.version == 1
+}
+
+priv fn stream_test_schema() -> Vec<ColumnSpec> {
+    [
+        ColumnSpec { name: "schema_version", kind: .Int16, nullable: false },
+        ColumnSpec { name: "row_kind", kind: .Utf8, nullable: false },
+        ColumnSpec { name: "bucket_start", kind: .TimestampMillisUtc, nullable: false },
+        ColumnSpec { name: "requests", kind: .Int64, nullable: true },
+        ColumnSpec { name: "via_openrouter", kind: .Bool, nullable: true },
+        ColumnSpec { name: "session_key", kind: .Utf8, nullable: true },
+    ]
+}
+
+test "VortexFileWriter streams multi-chunk file byte-identical to in-memory VortexWriter" {
+    let n: u64 = 512
+
+    // Prepare 3 chunks with mixed encodings (constant, bitpacked+FOR, sparse, dict u8/u16, bool, all-null)
+    let rk_names: [str; 3] = ["request_hour", "session_hour", "latency_distribution"]
+    let sv = Vec.filled<i32>(n, 22i32)
+
+    let mem = VortexWriter.with_zone_len(stream_test_schema(), 256u64)
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/vortex-stream")?
+        // Use a tiny 128-byte flush threshold to force frequent mid-chunk flushes across alignments!
+        let fw = VortexFileWriter.with_options(
+            stream_test_schema(),
+            256u64,
+            128u64,
+            "/tmp/vortex-stream/out.vortex",
+            0o644u32,
+        )?
+
+        try {
+            for c in 0..3u64 {
+                let rk_bytes = std.bytes.of_str(rk_names[c])
+                let rk_offs: Vec<u64> = [0u64, rk_bytes.len()]
+                let rk_codes = Vec.filled<u32>(n, 1u32)
+
+                let bkt: Vec<i64> = Vec.with_capacity(n)
+                let req: Vec<i64> = Vec.with_capacity(n)
+                let req_v: Vec<u8> = Vec.with_capacity(n)
+                let vor: Vec<u8> = Vec.with_capacity(n)
+
+                let sd = std.bytes.Bytes.new()
+                let so: Vec<u64> = [0u64]
+                for k in 0..40u64 {
+                    sd.push_str("sess_${c}_${k}_abcdef012345")
+                    so.push(sd.len())
+                }
+                let sc: Vec<u32> = Vec.with_capacity(n)
+
+                for i in 0..n {
+                    bkt.push(1_700_000_000_000i64 + (c * 1000 + i).to_i64() * 1000i64)
+                    let is_null = (i % 13) == 0
+                    req.push(if is_null { 0i64 } else { (c * 100 + (i % 73)).to_i64() })
+                    req_v.push(if is_null { 0u8 } else { 1u8 })
+                    vor.push(((i + c) % 3).to_u8())
+                    sc.push(if (i % 11) == 0 { 0u32 } else { ((i % 40) + 1).to_u32() })
+                }
+
+                mem.write_col_i32_packed(0, sv.view_of(), [])?
+                mem.write_col_utf8_dict(1, rk_bytes.view_of(), rk_offs.view_of(), rk_codes.view_of())?
+                mem.write_col_i64_packed(2, bkt.view_of(), [])?
+                if c == 2 {
+                    mem.write_col_all_null(3, n)?
+                } else {
+                    mem.write_col_i64_packed(3, req.view_of(), req_v.view_of())?
+                }
+                mem.write_col_bool_state(4, vor.view_of())?
+                mem.write_col_utf8_dict(5, sd.view_of(), so.view_of(), sc.view_of())?
+                mem.commit_chunk(n)?
+
+                fw.write_col_i32_packed(0, sv.view_of(), [])?
+                fw.write_col_utf8_dict(1, rk_bytes.view_of(), rk_offs.view_of(), rk_codes.view_of())?
+                fw.write_col_i64_packed(2, bkt.view_of(), [])?
+                if c == 2 {
+                    fw.write_col_all_null(3, n)?
+                } else {
+                    fw.write_col_i64_packed(3, req.view_of(), req_v.view_of())?
+                }
+                fw.write_col_bool_state(4, vor.view_of())?
+                fw.write_col_utf8_dict(5, sd.view_of(), so.view_of(), sc.view_of())?
+                fw.commit_chunk(n)?
+
+                // After every commit_chunk, in-memory buffer is completely drained to disk!
+                assert fw.writer.buffered_bytes() == 0
+                assert fw.writer.flushed_bytes == mem.file_offset()
+            }
+        } catch {
+            err => {
+                fw.abort()
+                fail err
+            }
+        }
+
+        let mem_bytes = mem.finish([("organizationId", "all"), ("cubeSchemaVersion", "22")])
+        let streamed_size = fw.finish([("organizationId", "all"), ("cubeSchemaVersion", "22")])?
+        assert streamed_size == mem_bytes.len()
+
+        let disk_bytes = std.sys.Fs.read("/tmp/vortex-stream/out.vortex")?
+        assert disk_bytes.len() == mem_bytes.len()
+        for i in 0..mem_bytes.len() {
+            assert disk_bytes[i] == mem_bytes[i]
+        }
+
+        // Round-trip through blood_vortex.decode & blood_vortex.zones
+        let meta = blood_vortex.format.parse_vortex_meta(disk_bytes.view_of())?
+        let tbl = blood_vortex.decode.read_table(disk_bytes.view_of())?
+        assert tbl.row_count == n * 3
+        assert tbl.columns.len() == 6
+        let rk_zt = blood_vortex.zones.decode_column_zone_maps_from_file(disk_bytes.view_of(), meta, 1)?
+        let r_ses = blood_vortex.zones.prune_zone_table(rk_zt[0], .Eq { col: "row_kind", val: .Str("session_hour") })
+        assert r_ses.len() == 1 && r_ses[0].start == n && r_ses[0].end == n * 2
+
+        // Abort leaves no target file behind
+        let fw_abort = VortexFileWriter.create(stream_test_schema(), "/tmp/vortex-stream/aborted.vortex", 0o644u32)?
+        try {
+            fw_abort.write_chunk([
+                blood_vortex.decode.ColumnData.Int64 { values: [22], valid: [] },
+                blood_vortex.decode.ColumnData.Str { values: ["request_hour"], valid: [] },
+                blood_vortex.decode.ColumnData.Int64 { values: [1_700_000_000_000i64], valid: [] },
+                blood_vortex.decode.ColumnData.Int64 { values: [1], valid: [] },
+                blood_vortex.decode.ColumnData.Bool { values: [true], valid: [] },
+                blood_vortex.decode.ColumnData.Str { values: ["s1"], valid: [] },
+            ])?
+        } catch {
+            err => {
+                fw_abort.abort()
+                fail err
+            }
+        }
+        fw_abort.abort()
+        assert !std.sys.Fs.exists("/tmp/vortex-stream/aborted.vortex")?
+    }
 }

@@ -74,8 +74,8 @@ A standalone, zero-dependency [Vortex](https://vortex.dev/) v1 columnar file rea
 | LZ4-compressed `Buffer` | Not yet | Reserved `Compression::LZ4` enum in `array.fbs` |
 
 ### Streaming writer (`src/writer.blood`)
-- [x] Spec-compliant Vortex v1 file writer (`VortexWriter.new` → `write_chunk` or zero-copy packed column writers `write_col_*` + `commit_chunk` → `finish`)
-- [x] Emits `vortex.constant` (nulls, booleans, ints, strings, direct constant timestamps), `vortex.sparse` (mostly-null numeric & string columns), `vortex.runend` (including nullable runs), `fastlanes.for` + `fastlanes.bitpacked`, `vortex.dict` (`u8` ≤256 & `u16` ≤65,535 codes, with optional `vortex.runend` codes & `vortex.zstd` values), `vortex.zstd` (high-cardinality UTF-8), `vortex.varbinview` (16-byte aligned views), `vortex.primitive`, `vortex.bool` (+ validity children), `vortex.timestamp[ms]` / `vortex.timestamp[ms, tz=UTC]` Extensions, and `PostscriptMetadata`
+- [x] Spec-compliant Vortex v1 file writer (`VortexWriter.new` for in-memory buffers and `VortexFileWriter.create` for streaming disk output over `std.sys.AtomicFile` with bounded segment flushing → `write_chunk` or zero-copy packed column writers `write_col_*` + `commit_chunk` → `finish`)
+- [x] Emits `vortex.constant` (nulls, booleans, ints, strings, direct constant timestamps), `vortex.sparse` (mostly-null numeric & string columns), `vortex.runend` (including nullable runs), `fastlanes.for` + `fastlanes.bitpacked` (with outlier patches), `vortex.dict` (`u8` ≤256 & `u16` ≤65,535 codes, with optional `vortex.runend` / bitpacked codes & `vortex.zstd` values), `vortex.zstd` (high-cardinality UTF-8), `vortex.varbinview` (16-byte aligned views), `vortex.primitive`, `vortex.bool` (+ validity children), `vortex.timestamp[ms]` / `vortex.timestamp[ms, tz=UTC]` Extensions, and `PostscriptMetadata`
 - [x] Validated round-trip against official `vx inspect` and Python `vortex-data` (`vortex.open().to_arrow()`)
 - [x] `vortex.zoned` (`zones_0`) per-zone min/max/bounded-min/bounded-max/null-count statistics emission (`DEFAULT_ZONE_LEN = 8192`, configurable via `VortexWriter.with_zone_len`), validated against both `blood-vortex` pruning and official Rust `vortex-data` pushdown
 - [ ] FSST / ALP writer encoders
@@ -85,7 +85,7 @@ A standalone, zero-dependency [Vortex](https://vortex.dev/) v1 columnar file rea
 - [x] Sans-I/O `zones_0` predicate pushdown: `planColumnZones`, `readColumnZoneMaps`, `readColumnsZoneMaps` (tail-hit short-circuit + single coalesced Range GET), `pruneRowRanges` (UTF-8 byte-order string bounds, exact 64-bit `BigInt` bounds, NaN/null/`maxUnknown`-safe), and multi-range column readers (`readI64ColumnRanges`, `readBoolColumnRanges`, `readDictStrColumnRanges`)
 - [x] Slice-aware flat & dict decoders (`slice_start`, `slice_len`) so reading a small row range from a 20M-row `vortex.constant` or `vortex.dict` segment stays tightly bounded
 - [x] `BloodVortexRuntime`: checked WASM allocation lifecycle + bounded output-buffer growth on `-2`
-- [x] `openHttpVortexRangeReader`: suffix Range GET (compatible with SigV4 GET-only presigned URLs), strict HTTP 206 + `Content-Range` + `ETag`/`If-Match` pinning
+- [x] `openHttpVortexRangeReader`: suffix Range GET (compatible with SigV4 GET-only presigned URLs), strict HTTP 206 + `Content-Range` + `ETag`/`If-Match` pinning, Postscript-guided tail auto-growth, and optional `AbortSignal` forwarding
 - [x] `CoalescingRangeReader`: merges nearby byte ranges (default 256 KiB gap, 4 MiB max span) with bounded LRU/FIFO span cache (default 32 MiB)
 
 ---

@@ -2165,6 +2165,7 @@ export async function openHttpVortexRangeReader(
   fetchImpl: typeof globalThis.fetch = globalThis.fetch,
   tailBytesHint = 600 * 1024,
   maxTailBytes = DEFAULT_MAX_TAIL_BYTES,
+  signal?: AbortSignal,
 ): Promise<{ reader: RangeReader; tail: Uint8Array; etag: string }> {
   if (!Number.isSafeInteger(tailBytesHint) || tailBytesHint < 12) {
     throw new RangeError(`Invalid tailBytesHint: ${tailBytesHint}`);
@@ -2172,10 +2173,13 @@ export async function openHttpVortexRangeReader(
   if (!Number.isSafeInteger(maxTailBytes) || maxTailBytes < tailBytesHint) {
     throw new RangeError(`Invalid maxTailBytes: ${maxTailBytes}`);
   }
+  signal?.throwIfAborted();
   const initial = await fetchImpl(url, {
     method: "GET",
     headers: { Range: `bytes=-${tailBytesHint}` },
+    ...(signal ? { signal } : {}),
   });
+  signal?.throwIfAborted();
   if (initial.status !== 206) {
     throw new VortexHttpError(
       initial.status,
@@ -2191,6 +2195,7 @@ export async function openHttpVortexRangeReader(
     throw new Error(`Unexpected suffix Content-Range: bytes ${start}-${end}/${byteLength}`);
   }
   let tail = new Uint8Array(await initial.arrayBuffer());
+  signal?.throwIfAborted();
   if (tail.byteLength !== end - start + 1) {
     throw new Error(
       `Vortex tail length mismatch: expected ${end - start + 1}, got ${tail.byteLength}`,
@@ -2200,6 +2205,7 @@ export async function openHttpVortexRangeReader(
   const reader: RangeReader = {
     byteLength,
     async readRange(offset: number, length: number): Promise<Uint8Array> {
+      signal?.throwIfAborted();
       assertSafeRange(offset, length, byteLength);
       const wantEnd = offset + length - 1;
       const res = await fetchImpl(url, {
@@ -2208,7 +2214,9 @@ export async function openHttpVortexRangeReader(
           Range: `bytes=${offset}-${wantEnd}`,
           "If-Match": etag,
         },
+        ...(signal ? { signal } : {}),
       });
+      signal?.throwIfAborted();
       if (res.status === 412) {
         throw new VortexHttpError(412, "Vortex snapshot changed (ETag mismatch)");
       }
@@ -2222,6 +2230,7 @@ export async function openHttpVortexRangeReader(
         );
       }
       const body = new Uint8Array(await res.arrayBuffer());
+      signal?.throwIfAborted();
       if (body.byteLength !== length) {
         throw new Error(
           `Vortex Range body length mismatch: expected ${length}, got ${body.byteLength}`,

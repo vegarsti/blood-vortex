@@ -82,6 +82,51 @@ test("WASM runtime instantiates and exports version 1 with zone-map ABI", async 
   assert.equal(typeof runtime.exports.vb_decode_zone_map, "function");
 });
 
+test("openHttpVortexRangeReader forwards AbortSignal and stops on abort", async () => {
+  const controller = new AbortController();
+  const seenSignals = [];
+  const fakeBody = new Uint8Array(64);
+  const mockFetch = async (_input, init) => {
+    seenSignals.push(init?.signal ?? null);
+    return new Response(fakeBody, {
+      status: 206,
+      headers: {
+        ETag: '"etag-sig"',
+        "Content-Range": `bytes 0-${fakeBody.byteLength - 1}/${fakeBody.byteLength}`,
+      },
+    });
+  };
+  const opened = await openHttpVortexRangeReader(
+    "https://example.test/v22.vortex",
+    mockFetch,
+    64,
+    1024,
+    controller.signal,
+  );
+  assert.equal(seenSignals[0], controller.signal);
+
+  const reason = new Error("cancelled by caller");
+  controller.abort(reason);
+  await assert.rejects(
+    () => opened.reader.readRange(0, 8),
+    (err) => err === reason,
+  );
+  assert.equal(seenSignals.length, 1);
+
+  await assert.rejects(
+    () =>
+      openHttpVortexRangeReader(
+        "https://example.test/v22.vortex",
+        mockFetch,
+        64,
+        1024,
+        controller.signal,
+      ),
+    (err) => err === reason,
+  );
+  assert.equal(seenSignals.length, 1);
+});
+
 test("parseVortexRequiredTailBytes and openHttpVortexRangeReader auto-grow prefix when footer exceeds initial tail hint", async (t) => {
   assert.equal(parseVortexRequiredTailBytes(new Uint8Array(4), 4), null);
   assert.equal(parseVortexRequiredTailBytes(new Uint8Array(16), 16), null);
