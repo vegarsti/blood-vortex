@@ -2648,6 +2648,383 @@ pub fn decode_column_layout(
     fail blood_vortex.fb.ParseError.Unsupported { msg: "unsupported layout encoding: ${layout.encoding}" }
 }
 
+/// Dictionary-encoded UTF-8 batch (`codes[i] == 0` = null, `codes[i] >= 1` = `dict[codes[i] - 1]`).
+pub struct DictStrBatch {
+    pub dict: Vec<str>
+    pub codes: Vec<u32>
+}
+
+priv fn slice_column_data(
+    move col: ColumnData,
+    start: u64,
+    len: u64,
+) -> ColumnData {
+    if start == 0 && len == col.len() {
+        return move col
+    }
+    let end = start + len
+    match move col {
+        .Int64 { values, valid } => {
+            let v: Vec<i64> = Vec.with_capacity(len)
+            for i in start..end { v.push(values[i]) }
+            let vm: Vec<bool> = if valid.is_empty() {
+                []
+            } else {
+                let b = Vec.with_capacity<bool>(len)
+                for i in start..end { b.push(valid[i]) }
+                move b
+            }
+            .Int64 { values: move v, valid: move vm }
+        }
+        .UInt64 { values, valid } => {
+            let v: Vec<u64> = Vec.with_capacity(len)
+            for i in start..end { v.push(values[i]) }
+            let vm: Vec<bool> = if valid.is_empty() {
+                []
+            } else {
+                let b = Vec.with_capacity<bool>(len)
+                for i in start..end { b.push(valid[i]) }
+                move b
+            }
+            .UInt64 { values: move v, valid: move vm }
+        }
+        .Float64 { values, valid } => {
+            let v: Vec<f64> = Vec.with_capacity(len)
+            for i in start..end { v.push(values[i]) }
+            let vm: Vec<bool> = if valid.is_empty() {
+                []
+            } else {
+                let b = Vec.with_capacity<bool>(len)
+                for i in start..end { b.push(valid[i]) }
+                move b
+            }
+            .Float64 { values: move v, valid: move vm }
+        }
+        .Bool { values, valid } => {
+            let v: Vec<bool> = Vec.with_capacity(len)
+            for i in start..end { v.push(values[i]) }
+            let vm: Vec<bool> = if valid.is_empty() {
+                []
+            } else {
+                let b = Vec.with_capacity<bool>(len)
+                for i in start..end { b.push(valid[i]) }
+                move b
+            }
+            .Bool { values: move v, valid: move vm }
+        }
+        .Str { values, valid } => {
+            let v: Vec<str> = Vec.with_capacity(len)
+            for i in start..end { v.push(values[i].clone()) }
+            let vm: Vec<bool> = if valid.is_empty() {
+                []
+            } else {
+                let b = Vec.with_capacity<bool>(len)
+                for i in start..end { b.push(valid[i]) }
+                move b
+            }
+            .Str { values: move v, valid: move vm }
+        }
+    }
+}
+
+priv fn decode_node_slice(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    dtype: blood_vortex.format.DType,
+    total_len: u64,
+    slice_start: u64,
+    slice_len: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    if node.encoding == "vortex.constant" || node.encoding == "vortex.null" {
+        return decode_node(seg, arr, node, dtype, slice_len)?
+    }
+    let full = decode_node(seg, arr, node, dtype, total_len)?
+    slice_column_data(move full, slice_start, slice_len)
+}
+
+priv fn decode_column_range_walk(
+    file: [u8],
+    footer: blood_vortex.format.Footer,
+    layout: blood_vortex.format.Layout,
+    dtype: blood_vortex.format.DType,
+    cur_row: u64,
+    row_start: u64,
+    row_end: u64,
+    mut acc: Option<ColumnData>,
+) fails { blood_vortex.fb.ParseError } {
+    let chunk_end = cur_row + layout.row_count
+    if chunk_end <= row_start || cur_row >= row_end {
+        return
+    }
+    if layout.encoding == "vortex.flat" {
+        if layout.segments.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.flat layout missing segment" }
+        }
+        let seg_id = layout.segments[0].to_u64()
+        if seg_id >= footer.segment_specs.len() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "segment id out of bounds" }
+        }
+        let spec = footer.segment_specs[seg_id]
+        let seg = file[spec.offset..spec.offset + spec.length.to_u64()]
+        let arr = blood_vortex.format.parse_serialized_array(seg, footer.array_specs)?
+        let s_start = if row_start > cur_row { row_start - cur_row } else { 0u64 }
+        let s_end = if row_end < chunk_end { row_end - cur_row } else { layout.row_count }
+        let part = decode_node_slice(seg, arr, arr.root, dtype, layout.row_count, s_start, s_end - s_start)?
+        let prev = std.mem.replace(mut acc, .None)
+        acc = match move prev {
+            .None => .Some(move part)
+            .Some(existing) => .Some(append_column(move existing, move part)?)
+        }
+        return
+    }
+    if layout.encoding == "vortex.zoned.v2" || layout.encoding == "vortex.zoned" || layout.encoding == "vortex.stats" {
+        if layout.children.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "zoned layout missing data child" }
+        }
+        decode_column_range_walk(file, footer, layout.children[0], dtype, cur_row, row_start, row_end, mut acc)?
+        return
+    }
+    if layout.encoding == "vortex.chunked" {
+        let off = cur_row
+        for ch in layout.children {
+            decode_column_range_walk(file, footer, ch, dtype, off, row_start, row_end, mut acc)?
+            off = off + ch.row_count
+        }
+        return
+    }
+    if layout.encoding == "vortex.dict" {
+        let full = decode_column_layout(file, footer, layout, dtype)?
+        let s_start = if row_start > cur_row { row_start - cur_row } else { 0u64 }
+        let s_end = if row_end < chunk_end { row_end - cur_row } else { layout.row_count }
+        let part = slice_column_data(move full, s_start, s_end - s_start)
+        let prev = std.mem.replace(mut acc, .None)
+        acc = match move prev {
+            .None => .Some(move part)
+            .Some(existing) => .Some(append_column(move existing, move part)?)
+        }
+        return
+    }
+    fail blood_vortex.fb.ParseError.Unsupported { msg: "unsupported layout encoding: ${layout.encoding}" }
+}
+
+/// Decodes only rows `[row_start, row_end)` of one column layout, skipping
+/// non-overlapping chunks and avoiding full materialization on constant/null chunks.
+pub fn decode_column_range(
+    file: [u8],
+    footer: blood_vortex.format.Footer,
+    layout: blood_vortex.format.Layout,
+    dtype: blood_vortex.format.DType,
+    row_start: u64,
+    row_end: u64,
+) -> ColumnData fails { blood_vortex.fb.ParseError } {
+    if row_start > row_end || row_end > layout.row_count {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "row range out of bounds" }
+    }
+    if row_start == row_end {
+        return make_all_null_column(dtype, 0)
+    }
+    let acc: Option<ColumnData> = .None
+    decode_column_range_walk(file, footer, layout, dtype, 0, row_start, row_end, mut acc)?
+    match move acc {
+        .Some(col) => move col
+        .None => make_all_null_column(dtype, 0)
+    }
+}
+
+priv fn append_dict_str_node_slice(
+    seg: [u8],
+    arr: blood_vortex.format.SerializedArray,
+    node: blood_vortex.format.ArrayNode,
+    dtype: blood_vortex.format.DType,
+    total_len: u64,
+    slice_start: u64,
+    slice_len: u64,
+    mut dict: Vec<str>,
+    mut codes: Vec<u32>,
+) fails { blood_vortex.fb.ParseError } {
+    if slice_len == 0 { return }
+    if node.encoding == "vortex.null" {
+        for _ in 0..slice_len { codes.push(0u32) }
+        return
+    }
+    if node.encoding == "vortex.constant" {
+        let one = decode_node(seg, arr, node, dtype, 1u64)?
+        let .Str { values, valid } = move one else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "expected utf8 constant" }
+        }
+        if !valid.is_empty() && !valid[0] {
+            for _ in 0..slice_len { codes.push(0u32) }
+        } else {
+            let c = (dict.len() + 1).to_u32()
+            dict.push(values[0].clone())
+            for _ in 0..slice_len { codes.push(c) }
+        }
+        return
+    }
+    if node.encoding == "vortex.dict" && node.children.len() >= 2 {
+        let values_len: u64 = 0
+        let codes_pt = blood_vortex.format.PType.U8
+        let is_nullable_codes = false
+        let c = blood_vortex.fb.ProtoCursor.new()
+        loop {
+            match c.next_tag(node.metadata)? {
+                .None => break,
+                .Some((1, 0)) => { values_len = c.read_varint(node.metadata)? }
+                .Some((2, 0)) => { codes_pt = blood_vortex.format.ptype_from_u8(c.read_varint(node.metadata)?.to_u8())? }
+                .Some((3, 0)) => { is_nullable_codes = c.read_varint(node.metadata)? != 0 }
+                .Some((_, w)) => c.skip_field(node.metadata, w)?
+            }
+        }
+        let codes_col = decode_node(
+            seg, arr, node.children[0],
+            blood_vortex.format.DType.Primitive { ptype: codes_pt, nullable: is_nullable_codes },
+            total_len,
+        )?
+        let raw_codes = codes_col.as_u64_vec()?
+        let cvalid = codes_col.valid_mask()
+        let vals_col = decode_node(seg, arr, node.children[1], dtype, values_len)?
+        let .Str { values: dvals, valid: dvalid } = move vals_col else {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "expected utf8 dict values" }
+        }
+        let base_code = dict.len().to_u32()
+        for i in 0..dvals.len() {
+            dict.push(dvals[i].clone())
+        }
+        for i in 0..slice_len {
+            let src_i = slice_start + i
+            if !cvalid.is_empty() && !cvalid[src_i] {
+                codes.push(0u32)
+            } else {
+                let ci = raw_codes[src_i]
+                if ci >= dvals.len() || (!dvalid.is_empty() && !dvalid[ci]) {
+                    codes.push(0u32)
+                } else {
+                    codes.push(base_code + ci.to_u32() + 1u32)
+                }
+            }
+        }
+        return
+    }
+    // Generic fallback (varbinview, zstd, sparse, etc.)
+    let col = decode_node_slice(seg, arr, node, dtype, total_len, slice_start, slice_len)?
+    let .Str { values, valid } = move col else {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "expected utf8 column" }
+    }
+    let seen = Map.new<str, u32>()
+    for i in 0..values.len() {
+        if !valid.is_empty() && !valid[i] {
+            codes.push(0u32)
+        } else {
+            let s = values[i]
+            match seen.lookup(s) {
+                .Some(code) => codes.push(code),
+                .None => {
+                    let code = (dict.len() + 1).to_u32()
+                    seen.insert(s.clone(), code)
+                    dict.push(s.clone())
+                    codes.push(code)
+                }
+            }
+        }
+    }
+}
+
+priv fn decode_str_dict_range_walk(
+    file: [u8],
+    footer: blood_vortex.format.Footer,
+    layout: blood_vortex.format.Layout,
+    dtype: blood_vortex.format.DType,
+    cur_row: u64,
+    row_start: u64,
+    row_end: u64,
+    mut dict: Vec<str>,
+    mut codes: Vec<u32>,
+) fails { blood_vortex.fb.ParseError } {
+    let chunk_end = cur_row + layout.row_count
+    if chunk_end <= row_start || cur_row >= row_end {
+        return
+    }
+    if layout.encoding == "vortex.flat" {
+        if layout.segments.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "vortex.flat layout missing segment" }
+        }
+        let seg_id = layout.segments[0].to_u64()
+        if seg_id >= footer.segment_specs.len() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "segment id out of bounds" }
+        }
+        let spec = footer.segment_specs[seg_id]
+        let seg = file[spec.offset..spec.offset + spec.length.to_u64()]
+        let arr = blood_vortex.format.parse_serialized_array(seg, footer.array_specs)?
+        let s_start = if row_start > cur_row { row_start - cur_row } else { 0u64 }
+        let s_end = if row_end < chunk_end { row_end - cur_row } else { layout.row_count }
+        append_dict_str_node_slice(
+            seg, arr, arr.root, dtype, layout.row_count, s_start, s_end - s_start, mut dict, mut codes,
+        )?
+        return
+    }
+    if layout.encoding == "vortex.zoned.v2" || layout.encoding == "vortex.zoned" || layout.encoding == "vortex.stats" {
+        if layout.children.is_empty() {
+            fail blood_vortex.fb.ParseError.Invalid { msg: "zoned layout missing data child" }
+        }
+        decode_str_dict_range_walk(
+            file, footer, layout.children[0], dtype, cur_row, row_start, row_end, mut dict, mut codes,
+        )?
+        return
+    }
+    if layout.encoding == "vortex.chunked" {
+        let off = cur_row
+        for ch in layout.children {
+            decode_str_dict_range_walk(file, footer, ch, dtype, off, row_start, row_end, mut dict, mut codes)?
+            off = off + ch.row_count
+        }
+        return
+    }
+    // Fallback for vortex.dict layout
+    let col = decode_column_range(file, footer, layout, dtype, row_start - cur_row, row_end - cur_row)?
+    let .Str { values, valid } = move col else {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "expected utf8 column" }
+    }
+    let seen = Map.new<str, u32>()
+    for i in 0..values.len() {
+        if !valid.is_empty() && !valid[i] {
+            codes.push(0u32)
+        } else {
+            let s = values[i]
+            match seen.lookup(s) {
+                .Some(code) => codes.push(code),
+                .None => {
+                    let code = (dict.len() + 1).to_u32()
+                    seen.insert(s.clone(), code)
+                    dict.push(s.clone())
+                    codes.push(code)
+                }
+            }
+        }
+    }
+}
+
+/// Decodes rows `[row_start, row_end)` of a UTF-8 column directly into a dictionary + 1-based codes
+/// (`0 = null`) without gathering every row into an owned `str`.
+pub fn decode_column_str_dict_range(
+    file: [u8],
+    footer: blood_vortex.format.Footer,
+    layout: blood_vortex.format.Layout,
+    dtype: blood_vortex.format.DType,
+    row_start: u64,
+    row_end: u64,
+) -> DictStrBatch fails { blood_vortex.fb.ParseError } {
+    if row_start > row_end || row_end > layout.row_count {
+        fail blood_vortex.fb.ParseError.Invalid { msg: "row range out of bounds" }
+    }
+    let dict: Vec<str> = []
+    let codes: Vec<u32> = Vec.with_capacity(row_end - row_start)
+    if row_start < row_end {
+        decode_str_dict_range_walk(file, footer, layout, dtype, 0, row_start, row_end, mut dict, mut codes)?
+    }
+    DictStrBatch { dict: move dict, codes: move codes }
+}
+
 pub fn read_table(file: [u8]) -> TableData fails { blood_vortex.fb.ParseError } {
     let meta = blood_vortex.format.parse_vortex_meta(file)?
     let blood_vortex.format.DType.Struct { names, dtypes, .. } = meta.dtype else {
@@ -2718,6 +3095,21 @@ test "decode self-contained multi-chunk vortex table" {
     let ColumnData.Bool { values: flags, .. } = tbl.columns[3] else { assert false; return }
     assert flags[0] == true
     assert flags[5] == true
+
+    // Verify bounded decode_column_range and decode_column_str_dict_range across chunk boundaries!
+    let meta = blood_vortex.format.parse_vortex_meta(data.view_of())?
+    let blood_vortex.format.DType.Struct { dtypes, .. } = meta.dtype else { assert false; return }
+    let id_slice = decode_column_range(data.view_of(), meta.footer, meta.layout.children[0], dtypes[0], 2, 5)?
+    let ColumnData.Int64 { values: id_s, .. } = id_slice else { assert false; return }
+    assert id_s.len() == 3 && id_s[0] == 3 && id_s[1] == 4 && id_s[2] == 5
+
+    let city_dict = decode_column_str_dict_range(data.view_of(), meta.footer, meta.layout.children[2], dtypes[2], 1, 6)?
+    assert city_dict.codes.len() == 5
+    assert city_dict.dict[(city_dict.codes[0] - 1u32).to_u64()] == "bergen"
+    assert city_dict.codes[1] == 0u32 // row 2 was null
+    assert city_dict.dict[(city_dict.codes[2] - 1u32).to_u64()] == "oslo"
+    assert city_dict.dict[(city_dict.codes[3] - 1u32).to_u64()] == "trondheim"
+    assert city_dict.dict[(city_dict.codes[4] - 1u32).to_u64()] == "oslo"
 }
 
 test "fastlanes index bijection across all primitive widths" {
