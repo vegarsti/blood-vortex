@@ -17,10 +17,35 @@ pub struct ColumnSpec {
     pub nullable: bool
 }
 
-@derive(Copy)
+priv enum ChunkConst {
+    None
+    Null
+    I64(i64)
+    Bool(bool)
+    Str(Vec<u8>)
+}
+
+priv fn chunk_const_eq(a: ChunkConst, b: ChunkConst) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.I64(x), .I64(y)) => x == y,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Str(x), .Str(y)) => cmp_utf8_bytes(x.view_of(), y.view_of()) == .Equal,
+        _ => false,
+    }
+}
+
+priv fn chunk_const_is_some(c: ChunkConst) -> bool {
+    match c {
+        .None => false,
+        _ => true,
+    }
+}
+
 priv struct ChunkSeg {
     pub segment_id: u32
     pub rows: u64
+    pub const_val: ChunkConst
 }
 
 pub const DEFAULT_ZONE_LEN: u64 = 8_192
@@ -136,6 +161,7 @@ pub struct VortexWriter {
     pub layout_spec_map: Map<str, u16>
     pub segment_specs: Vec<blood_vortex.format.SegmentSpec>
     pub col_chunks: Vec<Vec<ChunkSeg>>
+    priv col_rows: Vec<u64>
     pub total_rows: u64
     pub zone_len: u64
     priv col_zones: Vec<Vec<ZoneAccum>>
@@ -154,6 +180,7 @@ pub fn VortexWriter.with_zone_len(move schema: Vec<ColumnSpec>, zone_len: u64) -
 
     let col_chunks: Vec<Vec<ChunkSeg>> = []
     let col_zones: Vec<Vec<ZoneAccum>> = []
+    let col_rows = Vec.filled<u64>(schema.len(), 0u64)
     for _ in 0..schema.len() {
         col_chunks.push([])
         col_zones.push([])
@@ -169,6 +196,7 @@ pub fn VortexWriter.with_zone_len(move schema: Vec<ColumnSpec>, zone_len: u64) -
         layout_spec_map: Map.new<str, u16>(),
         segment_specs: [],
         col_chunks: move col_chunks,
+        col_rows: move col_rows,
         total_rows: 0,
         zone_len,
         col_zones: move col_zones,
@@ -1680,6 +1708,123 @@ priv fn encode_utf8_dict_node(
     }
 }
 
+priv fn detect_i64_const(values: [i64], valid: [u8]) -> ChunkConst {
+    let n = values.len()
+    if n == 0 { return .None }
+    let has_null = false
+    let n_valid: u64 = 0
+    let first_val: i64 = 0
+    let all_same = true
+    for i in 0..n {
+        if !valid.is_empty() && valid[i] == 0u8 {
+            has_null = true
+        } else {
+            let v = values[i]
+            if n_valid == 0 { first_val = v }
+            else if v != first_val { all_same = false }
+            n_valid += 1
+        }
+    }
+    if n_valid == 0 { return .Null }
+    if !has_null && all_same { return .I64(first_val) }
+    .None
+}
+
+priv fn detect_utf8_dict_const(dict_data: [u8], dict_offsets: [u64], codes: [u32]) -> ChunkConst {
+    let n = codes.len()
+    if n == 0 { return .None }
+    let has_null = false
+    let first_code: u32 = 0u32
+    let n_valid: u64 = 0
+    let all_same = true
+    for c in codes {
+        if c == 0u32 {
+            has_null = true
+        } else {
+            if n_valid == 0 { first_code = c }
+            else if c != first_code { all_same = false }
+            n_valid += 1
+        }
+    }
+    if n_valid == 0 { return .Null }
+    if !has_null && all_same {
+        let di = (first_code - 1u32).to_u64()
+        let v: Vec<u8> = []
+        v.push_bytes(dict_data[dict_offsets[di]..dict_offsets[di + 1]])
+        return .Str(move v)
+    }
+    .None
+}
+
+priv fn detect_col_data_const(col: blood_vortex.decode.ColumnData) -> ChunkConst {
+    match col {
+        .Int64 { values, valid } => {
+            let n = values.len()
+            if n == 0 { return .None }
+            let has_null = false
+            let n_valid: u64 = 0
+            let first_val: i64 = 0
+            let all_same = true
+            for i in 0..n {
+                if !valid.is_empty() && !valid[i] { has_null = true }
+                else {
+                    if n_valid == 0 { first_val = values[i] }
+                    else if values[i] != first_val { all_same = false }
+                    n_valid += 1
+                }
+            }
+            if n_valid == 0 { .Null } else if !has_null && all_same { .I64(first_val) } else { .None }
+        }
+        .Float64 { values, valid } => {
+            if !values.is_empty() && all_null(valid) { .Null } else { .None }
+        }
+        .Bool { values, valid } => {
+            let n = values.len()
+            if n == 0 { return .None }
+            if all_null(valid) { return .Null }
+            if !has_any_null(valid) {
+                let b0 = values[0]
+                let same = for i in 1..n { if values[i] != b0 { break false } } else { true }
+                if same { return .Bool(b0) }
+            }
+            .None
+        }
+        .Str { values, valid } => {
+            let n = values.len()
+            if n == 0 { return .None }
+            if all_null(valid) { return .Null }
+            if !has_any_null(valid) {
+                let s0 = values[0]
+                let same = for i in 1..n { if values[i] != s0 { break false } } else { true }
+                if same {
+                    let v = std.bytes.of_str(s0)
+                    return .Str(move v)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn VortexWriter.try_coalesce_const(
+    mut w: VortexWriter,
+    col_idx: u64,
+    rows: u64,
+    c: ChunkConst,
+) -> bool {
+    if rows == 0 || !chunk_const_is_some(c) || w.col_chunks[col_idx].is_empty() {
+        return false
+    }
+    let last = w.col_chunks[col_idx].len() - 1
+    if chunk_const_eq(w.col_chunks[col_idx][last].const_val, c) {
+        w.col_chunks[col_idx][last].rows = w.col_chunks[col_idx][last].rows + rows
+        w.col_rows[col_idx] = w.col_rows[col_idx] + rows
+        return true
+    }
+    false
+}
+
 /// Zero-copy packed column chunk writers (call one per column `0..schema.len()`,
 /// then `commit_chunk(rows)`).
 pub fn VortexWriter.write_col_all_null(
@@ -1693,12 +1838,17 @@ pub fn VortexWriter.write_col_all_null(
     if count > 0 && !w.schema[col_idx].nullable {
         fail blood_vortex.fb.ParseError.Invalid { msg: "null value in non-nullable column ${w.schema[col_idx].name}" }
     }
+    if w.try_coalesce_const(col_idx, count, .Null) {
+        w.record_zones_all_null(col_idx, count)
+        return
+    }
     let bufs: Vec<SerBuf> = [SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 }]
     let const_enc = w.intern_array_spec("vortex.constant")
     let root = SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [0] }
     let (seg_bytes, align_exp) = pack_serialized_array(root, bufs)
     let seg_id = w.write_segment(seg_bytes, align_exp)
-    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: count })
+    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: count, const_val: .Null })
+    w.col_rows[col_idx] = w.col_rows[col_idx] + count
     w.record_zones_all_null(col_idx, count)
 }
 
@@ -1741,11 +1891,17 @@ pub fn VortexWriter.write_col_i64_packed(
             }
         }
     }
+    let cval = detect_i64_const(values, valid)
+    if w.try_coalesce_const(col_idx, values.len(), cval) {
+        w.record_zones_i64(col_idx, values, valid)
+        return
+    }
     let bufs: Vec<SerBuf> = []
     let root = encode_i64_packed_node(mut w, spec.kind, values, valid, mut bufs)
     let (seg_bytes, align_exp) = pack_serialized_array(root, bufs)
     let seg_id = w.write_segment(seg_bytes, align_exp)
-    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: values.len() })
+    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: values.len(), const_val: move cval })
+    w.col_rows[col_idx] = w.col_rows[col_idx] + values.len()
     w.record_zones_i64(col_idx, values, valid)
 }
 
@@ -1772,6 +1928,17 @@ pub fn VortexWriter.write_col_bool_state(
     }
     if !spec.nullable && has_null {
         fail blood_vortex.fb.ParseError.Invalid { msg: "null value in non-nullable column ${spec.name}" }
+    }
+    let cval: ChunkConst = if n > 0 && !has_false && !has_true {
+        .Null
+    } else if n > 0 && !has_null && (!has_false || !has_true) {
+        .Bool(has_true)
+    } else {
+        .None
+    }
+    if w.try_coalesce_const(col_idx, n, cval) {
+        w.record_zones_bool_state(col_idx, state)
+        return
     }
     let bufs: Vec<SerBuf> = []
     let root = if n > 0 && !has_false && !has_true {
@@ -1809,7 +1976,8 @@ pub fn VortexWriter.write_col_bool_state(
     }
     let (seg_bytes, align_exp) = pack_serialized_array(root, bufs)
     let seg_id = w.write_segment(seg_bytes, align_exp)
-    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: n })
+    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: n, const_val: move cval })
+    w.col_rows[col_idx] = w.col_rows[col_idx] + n
     w.record_zones_bool_state(col_idx, state)
 }
 
@@ -1834,26 +2002,29 @@ pub fn VortexWriter.write_col_utf8_dict(
             }
         }
     }
+    let cval = detect_utf8_dict_const(dict_data, dict_offsets, codes)
+    if w.try_coalesce_const(col_idx, codes.len(), cval) {
+        w.record_zones_utf8_dict(col_idx, dict_data, dict_offsets, codes)
+        return
+    }
     let bufs: Vec<SerBuf> = []
     let root = encode_utf8_dict_node(mut w, dict_data, dict_offsets, codes, mut bufs)
     let (seg_bytes, align_exp) = pack_serialized_array(root, bufs)
     let seg_id = w.write_segment(seg_bytes, align_exp)
-    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: codes.len() })
+    w.col_chunks[col_idx].push(ChunkSeg { segment_id: seg_id, rows: codes.len(), const_val: move cval })
+    w.col_rows[col_idx] = w.col_rows[col_idx] + codes.len()
     w.record_zones_utf8_dict(col_idx, dict_data, dict_offsets, codes)
 }
 
 pub fn VortexWriter.commit_chunk(mut w: VortexWriter, rows: u64) fails { blood_vortex.fb.ParseError } {
     if w.col_chunks.is_empty() { return }
-    let expected_chunks = w.col_chunks[0].len()
-    for i in 0..w.col_chunks.len() {
-        if w.col_chunks[i].len() != expected_chunks {
-            fail blood_vortex.fb.ParseError.Invalid { msg: "incomplete chunk column writes" }
-        }
-        if expected_chunks > 0 && w.col_chunks[i][expected_chunks - 1].rows != rows {
+    let expected_rows = w.total_rows + rows
+    for i in 0..w.col_rows.len() {
+        if w.col_rows[i] != expected_rows {
             fail blood_vortex.fb.ParseError.Invalid { msg: "inconsistent row count in column ${w.schema[i].name}" }
         }
     }
-    w.total_rows = w.total_rows + rows
+    w.total_rows = expected_rows
 }
 
 priv fn VortexWriter.encode_column_chunk(
@@ -2023,9 +2194,13 @@ pub fn VortexWriter.write_chunk(
         }
     }
     for i in 0..columns.len() {
-        let (seg_bytes, align_exp) = w.encode_column_chunk(w.schema[i], columns[i])?
-        let seg_id = w.write_segment(seg_bytes, align_exp)
-        w.col_chunks[i].push(ChunkSeg { segment_id: seg_id, rows })
+        let cval = detect_col_data_const(columns[i])
+        if !w.try_coalesce_const(i, rows, cval) {
+            let (seg_bytes, align_exp) = w.encode_column_chunk(w.schema[i], columns[i])?
+            let seg_id = w.write_segment(seg_bytes, align_exp)
+            w.col_chunks[i].push(ChunkSeg { segment_id: seg_id, rows, const_val: move cval })
+            w.col_rows[i] = w.col_rows[i] + rows
+        }
         w.record_zones_column_data(i, columns[i])
     }
     w.total_rows = w.total_rows + rows
@@ -2247,6 +2422,54 @@ priv fn build_v1_zoned_metadata(zone_len: u64, is_utf8: bool) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv fn encode_zone_utf8_col(
+    mut w: VortexWriter,
+    vals: [Vec<u8>],
+    valid: [u8],
+    mut bufs: Vec<SerBuf>,
+) -> SerNode {
+    let n = vals.len()
+    let seen = Map.new<str, u32>()
+    let dict_data = std.bytes.Bytes.new()
+    let dict_offsets: Vec<u64> = [0u64]
+    let codes: Vec<u32> = Vec.with_capacity(n)
+    let all_utf8 = for i in 0..n {
+        if !valid.is_empty() && valid[i] == 0u8 {
+            codes.push(0u32)
+        } else {
+            match try std.text.from_utf8_slice(vals[i].view_of()) {
+                .Ok(s) => {
+                    match seen.lookup(s) {
+                        .Some(c) => codes.push(c),
+                        .None => {
+                            let c = (dict_offsets.len()).to_u32() // 1-based
+                            seen.insert(s.clone(), c)
+                            dict_data.push_bytes(vals[i].view_of())
+                            dict_offsets.push(dict_data.len())
+                            codes.push(c)
+                        }
+                    }
+                }
+                .Err(_) => {
+                    break false
+                }
+            }
+        }
+    } else {
+        true
+    }
+    if all_utf8 {
+        return encode_utf8_dict_node(
+            mut w,
+            dict_data.view_of(),
+            dict_offsets.view_of(),
+            codes.view_of(),
+            mut bufs,
+        )
+    }
+    encode_varbinview_from_byte_vecs(mut w, vals, valid, mut bufs)
+}
+
 priv fn encode_zone_u64_col(
     mut w: VortexWriter,
     vals: [u64],
@@ -2268,6 +2491,47 @@ priv fn encode_zone_u64_col(
         bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_u64(vals[0]), align_exp: 0 })
         return SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [bidx] }
     }
+    // Check run-end compression when null_counts have long runs (e.g., all-null / all-valid sections)
+    if n >= 16 {
+        let runs: u64 = 1
+        for i in 1..n {
+            if vals[i] != vals[i - 1] { runs += 1 }
+        }
+        if runs * 3 < n {
+            let runend_enc = w.intern_array_spec("vortex.runend")
+            let prim_enc = w.intern_array_spec("vortex.primitive")
+            let ends: Vec<u64> = Vec.with_capacity(runs)
+            let run_vals: Vec<u64> = Vec.with_capacity(runs)
+            for i in 0..n {
+                if i + 1 == n || vals[i + 1] != vals[i] {
+                    ends.push(i + 1)
+                    run_vals.push(vals[i])
+                }
+            }
+            let (ends_node, ends_pt) = encode_runend_ends_node(mut w, ends.view_of(), n, mut bufs)
+            let raw_vals = std.bytes.Bytes.with_capacity(runs * 8)
+            for v in run_vals { raw_vals.push_u64_le(v) }
+            let vbidx = bufs.len().to_u16()
+            bufs.push(SerBuf { bytes: std.bytes.Bytes.into_vec(move raw_vals), align_exp: 3 })
+            let vals_node = SerNode {
+                encoding: prim_enc,
+                metadata: [],
+                children: [],
+                buffer_indices: [vbidx],
+            }
+            let rm = std.bytes.Bytes.new()
+            blood_vortex.fb_write.proto_push_tag(mut rm, 1, 0)
+            blood_vortex.fb_write.proto_push_varint(mut rm, ends_pt)
+            blood_vortex.fb_write.proto_push_tag(mut rm, 2, 0)
+            blood_vortex.fb_write.proto_push_varint(mut rm, ends.len())
+            return SerNode {
+                encoding: runend_enc,
+                metadata: std.bytes.Bytes.into_vec(move rm),
+                children: [move ends_node, move vals_node],
+                buffer_indices: [],
+            }
+        }
+    }
     let prim_enc = w.intern_array_spec("vortex.primitive")
     let raw = std.bytes.Bytes.with_capacity(n * 8)
     for v in vals { raw.push_u64_le(v) }
@@ -2276,9 +2540,52 @@ priv fn encode_zone_u64_col(
     SerNode { encoding: prim_enc, metadata: [], children: [], buffer_indices: [bidx] }
 }
 
-priv fn VortexWriter.write_column_zone_segment(mut w: VortexWriter, col_idx: u64) -> (u32, u64, Vec<u8>) {
-    let spec = w.schema[col_idx]
-    let zones = w.col_zones[col_idx]
+priv fn zone_accum_from_const(rows: u64, c: ChunkConst) -> ZoneAccum {
+    let z = ZoneAccum.empty()
+    match c {
+        .Null => { z.null_count = rows }
+        .I64(v) => { z.push_i64(v) }
+        .Bool(b) => { z.push_bool(b) }
+        .Str(raw) => { z.push_bytes(raw.view_of()) }
+        .None => {}
+    }
+    move z
+}
+
+priv fn fold_zone_accums(kind: ColumnKind, zones: [ZoneAccum]) -> ZoneAccum {
+    let out = ZoneAccum.empty()
+    for z in zones {
+        out.null_count = out.null_count + z.null_count
+        if z.has_val {
+            match kind {
+                .Int16 | .Int64 | .TimestampMillis | .TimestampMillisUtc => {
+                    out.push_i64(z.min_i64)
+                    out.push_i64(z.max_i64)
+                }
+                .Float64 => {
+                    out.push_f64(z.min_f64)
+                    out.push_f64(z.max_f64)
+                }
+                .Bool => {
+                    out.push_bool(z.min_bool)
+                    out.push_bool(z.max_bool)
+                }
+                .Utf8 => {
+                    out.push_bytes(z.min_str.view_of())
+                    out.push_bytes(z.max_str.view_of())
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn VortexWriter.write_zone_segment_from_accums(
+    mut w: VortexWriter,
+    spec: ColumnSpec,
+    zones: [ZoneAccum],
+    zone_len: u64,
+) -> (u32, u64, Vec<u8>) {
     let nz = zones.len()
     let bufs: Vec<SerBuf> = []
 
@@ -2410,14 +2717,14 @@ priv fn VortexWriter.write_column_zone_segment(mut w: VortexWriter, col_idx: u64
                     }
                 }
             }
-            let mn = encode_varbinview_from_byte_vecs(mut w, min_vecs.view_of(), v_slice, mut bufs)
+            let mn = encode_zone_utf8_col(mut w, min_vecs.view_of(), v_slice, mut bufs)
             let mx = if !any_zone_non_empty {
                 let const_enc = w.intern_array_spec("vortex.constant")
                 let bi = bufs.len().to_u16()
                 bufs.push(SerBuf { bytes: blood_vortex.fb_write.encode_scalar_null(), align_exp: 0 })
                 SerNode { encoding: const_enc, metadata: [], children: [], buffer_indices: [bi] }
             } else {
-                let bound_node = encode_varbinview_from_byte_vecs(mut w, max_vecs.view_of(), v_slice, mut bufs)
+                let bound_node = encode_zone_utf8_col(mut w, max_vecs.view_of(), v_slice, mut bufs)
                 let unk_node = if !any_unk {
                     let const_enc = w.intern_array_spec("vortex.constant")
                     let bi = bufs.len().to_u16()
@@ -2455,8 +2762,14 @@ priv fn VortexWriter.write_column_zone_segment(mut w: VortexWriter, col_idx: u64
     }
     let (seg_bytes, align_exp) = pack_serialized_array(root, bufs)
     let seg_id = w.write_segment(seg_bytes, align_exp)
-    let meta = build_v1_zoned_metadata(w.zone_len, spec.kind == .Utf8)
+    let meta = build_v1_zoned_metadata(zone_len, spec.kind == .Utf8)
     (seg_id, nz, move meta)
+}
+
+priv enum ColZonePlan {
+    None
+    Single((u32, u64, Vec<u8>))
+    PerChunk(Vec<(u32, u64, Vec<u8>)>)
 }
 
 priv fn VortexWriter.build_layout_fb(mut w: VortexWriter) -> Vec<u8> {
@@ -2466,11 +2779,48 @@ priv fn VortexWriter.build_layout_fb(mut w: VortexWriter) -> Vec<u8> {
     let emit_zones = w.zone_len > 0 && w.total_rows > 0
     let zoned_id: u16 = if emit_zones { w.intern_layout_spec("vortex.zoned") } else { 0u16 }
 
-    // Pre-write zone segments before starting FlatBuffer layout build
-    let zone_segs: Vec<(u32, u64, Vec<u8>)> = []
+    // Pre-write zone segments right before dtype/layout/footer so they sit inside the file tail.
+    // - 1-chunk columns emit a single 1-entry zone covering [0, total_rows).
+    // - <=64 all-constant-chunk columns (e.g. row_kind, dimension_mask) emit exact per-chunk
+    //   1-entry vortex.zoned layouts inside vortex.chunked, eliminating boundary false positives.
+    // - All other columns emit one top-level vortex.zoned with zone_len = w.zone_len.
+    let col_zone_plans: Vec<ColZonePlan> = []
     if emit_zones {
         for i in 0..w.col_chunks.len() {
-            zone_segs.push(w.write_column_zone_segment(i))
+            let spec = w.schema[i]
+            let nch = w.col_chunks[i].len()
+            if nch == 1 {
+                let folded = if chunk_const_is_some(w.col_chunks[i][0].const_val) {
+                    zone_accum_from_const(w.total_rows, w.col_chunks[i][0].const_val)
+                } else {
+                    fold_zone_accums(spec.kind, w.col_zones[i].view_of())
+                }
+                let one: Vec<ZoneAccum> = [move folded]
+                let zseg = w.write_zone_segment_from_accums(spec, one.view_of(), w.total_rows)
+                col_zone_plans.push(.Single(move zseg))
+            } else if nch > 1 && nch <= 64 {
+                let all_const = for ch in w.col_chunks[i] {
+                    if !chunk_const_is_some(ch.const_val) { break false }
+                } else {
+                    true
+                }
+                if all_const {
+                    let per_ch: Vec<(u32, u64, Vec<u8>)> = Vec.with_capacity(nch)
+                    for k in 0..nch {
+                        let ch_rows = w.col_chunks[i][k].rows
+                        let za = zone_accum_from_const(ch_rows, w.col_chunks[i][k].const_val)
+                        let one: Vec<ZoneAccum> = [move za]
+                        per_ch.push(w.write_zone_segment_from_accums(spec, one.view_of(), ch_rows))
+                    }
+                    col_zone_plans.push(.PerChunk(move per_ch))
+                } else {
+                    let zseg = w.write_zone_segment_from_accums(spec, w.col_zones[i].view_of(), w.zone_len)
+                    col_zone_plans.push(.Single(move zseg))
+                }
+            } else {
+                let zseg = w.write_zone_segment_from_accums(spec, w.col_zones[i].view_of(), w.zone_len)
+                col_zone_plans.push(.Single(move zseg))
+            }
         }
     }
 
@@ -2478,49 +2828,112 @@ priv fn VortexWriter.build_layout_fb(mut w: VortexWriter) -> Vec<u8> {
     let col_layout_offs: Vec<u64> = []
     for i in 0..w.col_chunks.len() {
         let chunks = w.col_chunks[i]
-        let data_off = if chunks.len() == 1 {
-            let segs = fb.create_u32_vec([chunks[0].segment_id])
-            fb.start_table()
-            fb.add_u16(0, flat_id, 0)
-            fb.add_u64(1, chunks[0].rows, 0)
-            fb.add_offset(4, segs)
-            fb.end_table()
+        if emit_zones {
+            match col_zone_plans[i] {
+                .PerChunk(per_ch) => {
+                    let ch_offs: Vec<u64> = []
+                    for k in 0..chunks.len() {
+                        let ch = chunks[k]
+                        let d_segs = fb.create_u32_vec([ch.segment_id])
+                        fb.start_table()
+                        fb.add_u16(0, flat_id, 0)
+                        fb.add_u64(1, ch.rows, 0)
+                        fb.add_offset(4, d_segs)
+                        let data_off = fb.end_table()
+
+                        let (z_seg_id, z_rows, z_meta) = per_ch[k]
+                        let z_segs = fb.create_u32_vec([z_seg_id])
+                        fb.start_table()
+                        fb.add_u16(0, flat_id, 0)
+                        fb.add_u64(1, z_rows, 0)
+                        fb.add_offset(4, z_segs)
+                        let zones_off = fb.end_table()
+
+                        let meta_off = fb.create_bytes(z_meta)
+                        let z_ch_vec = fb.create_offset_vec([data_off, zones_off])
+                        fb.start_table()
+                        fb.add_u16(0, zoned_id, 0)
+                        fb.add_u64(1, ch.rows, 0)
+                        fb.add_offset(2, meta_off)
+                        fb.add_offset(3, z_ch_vec)
+                        ch_offs.push(fb.end_table())
+                    }
+                    let ch_vec = fb.create_offset_vec(ch_offs)
+                    fb.start_table()
+                    fb.add_u16(0, chunked_id, 0)
+                    fb.add_u64(1, w.total_rows, 0)
+                    fb.add_offset(3, ch_vec)
+                    col_layout_offs.push(fb.end_table())
+                }
+                .Single(zseg) => {
+                    let data_off = if chunks.len() == 1 {
+                        let segs = fb.create_u32_vec([chunks[0].segment_id])
+                        fb.start_table()
+                        fb.add_u16(0, flat_id, 0)
+                        fb.add_u64(1, chunks[0].rows, 0)
+                        fb.add_offset(4, segs)
+                        fb.end_table()
+                    } else {
+                        let ch_offs: Vec<u64> = []
+                        for ch in chunks {
+                            let segs = fb.create_u32_vec([ch.segment_id])
+                            fb.start_table()
+                            fb.add_u16(0, flat_id, 0)
+                            fb.add_u64(1, ch.rows, 0)
+                            fb.add_offset(4, segs)
+                            ch_offs.push(fb.end_table())
+                        }
+                        let ch_vec = fb.create_offset_vec(ch_offs)
+                        fb.start_table()
+                        fb.add_u16(0, chunked_id, 0)
+                        fb.add_u64(1, w.total_rows, 0)
+                        fb.add_offset(3, ch_vec)
+                        fb.end_table()
+                    }
+                    let (z_seg_id, z_rows, z_meta) = zseg
+                    let z_segs = fb.create_u32_vec([z_seg_id])
+                    fb.start_table()
+                    fb.add_u16(0, flat_id, 0)
+                    fb.add_u64(1, z_rows, 0)
+                    fb.add_offset(4, z_segs)
+                    let zones_off = fb.end_table()
+
+                    let meta_off = fb.create_bytes(z_meta)
+                    let z_ch_vec = fb.create_offset_vec([data_off, zones_off])
+                    fb.start_table()
+                    fb.add_u16(0, zoned_id, 0)
+                    fb.add_u64(1, w.total_rows, 0)
+                    fb.add_offset(2, meta_off)
+                    fb.add_offset(3, z_ch_vec)
+                    col_layout_offs.push(fb.end_table())
+                }
+                .None => {}
+            }
         } else {
-            let ch_offs: Vec<u64> = []
-            for ch in chunks {
-                let segs = fb.create_u32_vec([ch.segment_id])
+            let data_off = if chunks.len() == 1 {
+                let segs = fb.create_u32_vec([chunks[0].segment_id])
                 fb.start_table()
                 fb.add_u16(0, flat_id, 0)
-                fb.add_u64(1, ch.rows, 0)
+                fb.add_u64(1, chunks[0].rows, 0)
                 fb.add_offset(4, segs)
-                ch_offs.push(fb.end_table())
+                fb.end_table()
+            } else {
+                let ch_offs: Vec<u64> = []
+                for ch in chunks {
+                    let segs = fb.create_u32_vec([ch.segment_id])
+                    fb.start_table()
+                    fb.add_u16(0, flat_id, 0)
+                    fb.add_u64(1, ch.rows, 0)
+                    fb.add_offset(4, segs)
+                    ch_offs.push(fb.end_table())
+                }
+                let ch_vec = fb.create_offset_vec(ch_offs)
+                fb.start_table()
+                fb.add_u16(0, chunked_id, 0)
+                fb.add_u64(1, w.total_rows, 0)
+                fb.add_offset(3, ch_vec)
+                fb.end_table()
             }
-            let ch_vec = fb.create_offset_vec(ch_offs)
-            fb.start_table()
-            fb.add_u16(0, chunked_id, 0)
-            fb.add_u64(1, w.total_rows, 0)
-            fb.add_offset(3, ch_vec)
-            fb.end_table()
-        }
-
-        if emit_zones {
-            let (z_seg_id, z_rows, z_meta) = zone_segs[i]
-            let z_segs = fb.create_u32_vec([z_seg_id])
-            fb.start_table()
-            fb.add_u16(0, flat_id, 0)
-            fb.add_u64(1, z_rows, 0)
-            fb.add_offset(4, z_segs)
-            let zones_off = fb.end_table()
-
-            let meta_off = fb.create_bytes(z_meta)
-            let z_ch_vec = fb.create_offset_vec([data_off, zones_off])
-            fb.start_table()
-            fb.add_u16(0, zoned_id, 0)
-            fb.add_u64(1, w.total_rows, 0)
-            fb.add_offset(2, meta_off)
-            fb.add_offset(3, z_ch_vec)
-            col_layout_offs.push(fb.end_table())
-        } else {
             col_layout_offs.push(data_off)
         }
     }
@@ -2999,7 +3412,11 @@ test "vortex.zoned zones_0 emission prunes row_kind, bucket_start, and nullable 
 
     let bytes = w.finish([])
     let meta = blood_vortex.format.parse_vortex_meta(bytes.view_of())?
-    assert meta.layout.children[0].encoding == "vortex.zoned"
+    // Constant-chunked row_kind emits exact per-chunk vortex.zoned inside vortex.chunked;
+    // variable bucket_start emits top-level vortex.zoned.
+    assert meta.layout.children[0].encoding == "vortex.chunked"
+    assert meta.layout.children[0].children[0].encoding == "vortex.zoned"
+    assert meta.layout.children[2].encoding == "vortex.zoned"
 
     // Full decode still round-trips through vortex.zoned transparently
     let tbl = blood_vortex.decode.read_table(bytes.view_of())?
@@ -3279,4 +3696,59 @@ test "VortexFileWriter streams multi-chunk file byte-identical to in-memory Vort
         fw_abort.abort()
         assert !std.sys.Fs.exists("/tmp/vortex-stream/aborted.vortex")?
     }
+}
+
+test "constant chunk coalescing and exact per-chunk zones eliminate boundary false positives" {
+    let schema: Vec<ColumnSpec> = [
+        ColumnSpec { name: "schema_version", kind: .Int16, nullable: false },
+        ColumnSpec { name: "row_kind", kind: .Utf8, nullable: false },
+        ColumnSpec { name: "dimension_mask", kind: .Utf8, nullable: false },
+        ColumnSpec { name: "requests", kind: .Int64, nullable: true },
+    ]
+    // Non-multiple-of-64 section sizes where fixed 64-row zones would straddle
+    // latency_distribution -> routing_hour (lexicographically bracketing "request_hour")
+    // and model -> provider (lexicographically bracketing "model_provider")!
+    let w = VortexWriter.with_zone_len(move schema, 64u64)
+    let sections: [(str, str, u64); 4] = [
+        ("latency_distribution", "model", 103u64),
+        ("routing_hour", "provider", 77u64),
+        ("request_hour", "model_provider", 59u64),
+        ("request_hour", "model_provider", 41u64),
+    ]
+    for s in 0..4u64 {
+        let (rk, mk, n) = sections[s]
+        let rk_b = std.bytes.of_str(rk)
+        let mk_b = std.bytes.of_str(mk)
+        w.write_col_i32_packed(0, Vec.filled<i32>(n, 22i32).view_of(), [])?
+        w.write_col_utf8_dict(1, rk_b.view_of(), [0u64, rk_b.len()], Vec.filled<u32>(n, 1u32).view_of())?
+        w.write_col_utf8_dict(2, mk_b.view_of(), [0u64, mk_b.len()], Vec.filled<u32>(n, 1u32).view_of())?
+        if s < 2 {
+            w.write_col_all_null(3, n)?
+        } else {
+            let req: Vec<i64> = Vec.with_capacity(n)
+            for i in 0..n { req.push((i + 1).to_i64()) }
+            w.write_col_i64_packed(3, req.view_of(), [])?
+        }
+        w.commit_chunk(n)?
+    }
+
+    // Verify constant coalescing: schema_version collapsed 4 -> 1 chunk, row_kind 4 -> 3, requests null 2 -> 1!
+    assert w.col_chunks[0].len() == 1 && w.col_chunks[0][0].rows == 280
+    assert w.col_chunks[1].len() == 3 && w.col_chunks[1][2].rows == 100
+    assert w.col_chunks[2].len() == 3 && w.col_chunks[2][2].rows == 100
+    assert w.col_chunks[3].len() == 3 && w.col_chunks[3][0].rows == 180
+
+    let bytes = w.finish([])
+    let meta = blood_vortex.format.parse_vortex_meta(bytes.view_of())?
+    let tbl = blood_vortex.decode.read_table(bytes.view_of())?
+    assert tbl.row_count == 280
+
+    // Exact pruning: ONLY [180, 280) survives (ZERO boundary false positives at row 103!)
+    let rk_zt = blood_vortex.zones.decode_column_zone_maps_from_file(bytes.view_of(), meta, 1)?
+    let mk_zt = blood_vortex.zones.decode_column_zone_maps_from_file(bytes.view_of(), meta, 2)?
+    assert rk_zt.len() == 1 && rk_zt[0].entries.len() == 3
+    let r_rk = blood_vortex.zones.prune_zone_table(rk_zt[0], .Eq { col: "row_kind", val: .Str("request_hour") })
+    let r_mk = blood_vortex.zones.prune_zone_table(mk_zt[0], .Eq { col: "dimension_mask", val: .Str("model_provider") })
+    let r_both = blood_vortex.zones.intersect_ranges(r_rk.view_of(), r_mk.view_of())
+    assert r_both.len() == 1 && r_both[0].start == 180 && r_both[0].end == 280
 }

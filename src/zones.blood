@@ -139,6 +139,7 @@ pub struct ZoneMapPlan {
     pub zone_map_idx: u64
     pub encoding: str
     pub zone_len: u64
+    pub row_offset: u64
     pub row_count: u64
     pub zone_count: u64
     pub logical_stats: bool
@@ -340,6 +341,7 @@ priv fn parse_v1_zoned_plan(
             zone_map_idx: 0,
             encoding: "vortex.zoned",
             zone_len,
+            row_offset: 0,
             row_count: layout.row_count,
             zone_count: zlayout.row_count,
             logical_stats,
@@ -385,6 +387,7 @@ priv fn parse_v2_zoned_plans(
             zone_map_idx: i,
             encoding: "vortex.zoned.v2",
             zone_len: zm.zone_len,
+            row_offset: 0,
             row_count: layout.row_count,
             zone_count: zlayout.row_count,
             logical_stats,
@@ -455,6 +458,7 @@ priv fn parse_legacy_stats_plan(
             zone_map_idx: 0,
             encoding: "vortex.stats",
             zone_len,
+            row_offset: 0,
             row_count: layout.row_count,
             zone_count: zlayout.row_count,
             logical_stats: false,
@@ -465,6 +469,8 @@ priv fn parse_legacy_stats_plan(
 }
 
 /// Inspects a column's layout node and returns its zone-map plans (empty if not zoned).
+/// Supports top-level `vortex.zoned`, `vortex.zoned.v2`, `vortex.stats`, and
+/// `vortex.chunked` whose children are individually zoned (chunk-aligned exact zones).
 pub fn plan_column_zone_maps(
     layout: blood_vortex.format.Layout,
     dtype: blood_vortex.format.DType,
@@ -477,6 +483,34 @@ pub fn plan_column_zone_maps(
     }
     if layout.encoding == "vortex.stats" {
         return parse_legacy_stats_plan(layout, dtype)?
+    }
+    if layout.encoding == "vortex.chunked" && !layout.children.is_empty() {
+        let out: Vec<ZoneMapPlan> = []
+        let cur_row: u64 = 0
+        let next_idx: u64 = 0
+        for ch in layout.children {
+            let sub = plan_column_zone_maps(ch, dtype)?
+            if sub.is_empty() {
+                // Soundness: if any chunk lacks zone stats, do not emit partial coverage.
+                return []
+            }
+            for p in move sub {
+                out.push(ZoneMapPlan {
+                    zone_map_idx: next_idx,
+                    encoding: move p.encoding,
+                    zone_len: p.zone_len,
+                    row_offset: cur_row + p.row_offset,
+                    row_count: p.row_count,
+                    zone_count: p.zone_count,
+                    logical_stats: p.logical_stats,
+                    stats: move p.stats,
+                    zones_layout: move p.zones_layout,
+                })
+                next_idx = next_idx + 1
+            }
+            cur_row = cur_row + ch.row_count
+        }
+        return move out
     }
     []
 }
@@ -1002,11 +1036,12 @@ pub fn decode_zone_map_segment(
         fail blood_vortex.fb.ParseError.Invalid { msg: "zone segment range exceeds zone_count" }
     }
     let entries = Vec.with_capacity<ZoneEntry>(zone_rows)
+    let plan_end = plan.row_offset + plan.row_count
     for i in 0..zone_rows {
         let z = zone_offset + i
-        let rs = z * plan.zone_len
+        let rs = plan.row_offset + z * plan.zone_len
         let re_raw = rs + plan.zone_len
-        let re = if re_raw > plan.row_count { plan.row_count } else { re_raw }
+        let re = if re_raw > plan_end { plan_end } else { re_raw }
         entries.push(ZoneEntry {
             zone_idx: z,
             row_start: rs,
@@ -1105,7 +1140,59 @@ pub fn decode_column_zone_maps_from_file(
     if col_idx >= names.len() || col_idx >= meta.layout.children.len() {
         fail blood_vortex.fb.ParseError.Invalid { msg: "column index out of bounds" }
     }
-    let plans = plan_column_zone_maps(meta.layout.children[col_idx], dtypes[col_idx])?
+    let col_layout = meta.layout.children[col_idx]
+    let plans = plan_column_zone_maps(col_layout, dtypes[col_idx])?
+    let is_partition = if plans.len() > 1 {
+        let expected_off: u64 = 0
+        let ok = for p in plans {
+            if p.row_offset != expected_off { break false }
+            expected_off = expected_off + p.row_count
+        } else {
+            expected_off == col_layout.row_count
+        }
+        ok
+    } else {
+        false
+    }
+    if is_partition {
+        let merged: Vec<ZoneEntry> = []
+        let z_seq: u64 = 0
+        for p in plans {
+            let sub_entries: Vec<ZoneEntry> = []
+            collect_zone_layout_entries(
+                file, meta.footer, p.zones_layout,
+                col_idx, names[col_idx], dtypes[col_idx], p, 0, mut sub_entries,
+            )?
+            for e in move sub_entries {
+                merged.push(ZoneEntry {
+                    zone_idx: z_seq,
+                    row_start: e.row_start,
+                    row_end: e.row_end,
+                    min: move e.min,
+                    min_exact: e.min_exact,
+                    max: move e.max,
+                    max_exact: e.max_exact,
+                    max_unknown: e.max_unknown,
+                    null_count: e.null_count,
+                    nan_count: e.nan_count,
+                    is_constant: e.is_constant,
+                })
+                z_seq = z_seq + 1
+            }
+        }
+        return [
+            ZoneTable {
+                col_idx,
+                col_name: names[col_idx].clone(),
+                dtype_label: dtypes[col_idx].label(),
+                value_type: dtype_value_type(dtypes[col_idx]),
+                is_float: is_float_dtype(dtypes[col_idx]),
+                zone_len: 0,
+                row_count: col_layout.row_count,
+                entries: move merged,
+            }
+        ]
+    }
     let tables: Vec<ZoneTable> = []
     for p in plans {
         let entries: Vec<ZoneEntry> = []
@@ -1525,6 +1612,8 @@ pub fn zone_plans_to_json(
         push_json_str(mut out, p.encoding)
         out.push_str(",\"zoneLen\":")
         out.push_u64(p.zone_len)
+        out.push_str(",\"rowOffset\":")
+        out.push_u64(p.row_offset)
         out.push_str(",\"rowCount\":")
         out.push_u64(p.row_count)
         out.push_str(",\"zoneCount\":")

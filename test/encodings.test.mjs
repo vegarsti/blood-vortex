@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   BloodVortexRuntime,
   CoalescingRangeReader,
+  evaluateZonePredicate,
   openHttpVortexRangeReader,
   parseVortexRequiredTailBytes,
 } from "../dist/blood-vortex.js";
@@ -80,6 +81,67 @@ test("WASM runtime instantiates and exports version 1 with zone-map ABI", async 
   assert.equal(runtime.version(), 1);
   assert.equal(typeof runtime.exports.vb_plan_col_zones, "function");
   assert.equal(typeof runtime.exports.vb_decode_zone_map, "function");
+});
+
+test("evaluateZonePredicate prunes synchronously from cached zone tables", () => {
+  const meta = {
+    version: 1,
+    rows: 280,
+    segments: 10,
+    layout: "vortex.struct",
+    columns: [
+      { name: "row_kind", dtype: "utf8" },
+      { name: "dimension_mask", dtype: "utf8" },
+    ],
+  };
+  const zoneMaps = new Map([
+    [
+      0,
+      [
+        {
+          colIndex: 0,
+          colName: "row_kind",
+          dtype: "utf8",
+          valueType: "str",
+          isFloat: false,
+          zoneLen: 0,
+          rowCount: 280,
+          entries: [
+            { zone: 0, rowStart: 0, rowEnd: 103, min: "latency_distribution", minExact: true, max: "latency_distribution", maxExact: true, maxUnknown: false, nullCount: 0, nanCount: null, isConstant: null },
+            { zone: 1, rowStart: 103, rowEnd: 180, min: "routing_hour", minExact: true, max: "routing_hour", maxExact: true, maxUnknown: false, nullCount: 0, nanCount: null, isConstant: null },
+            { zone: 2, rowStart: 180, rowEnd: 280, min: "request_hour", minExact: true, max: "request_hour", maxExact: true, maxUnknown: false, nullCount: 0, nanCount: null, isConstant: null },
+          ],
+        },
+      ],
+    ],
+    [
+      1,
+      [
+        {
+          colIndex: 1,
+          colName: "dimension_mask",
+          dtype: "utf8",
+          valueType: "str",
+          isFloat: false,
+          zoneLen: 0,
+          rowCount: 280,
+          entries: [
+            { zone: 0, rowStart: 0, rowEnd: 103, min: "model", minExact: true, max: "model", maxExact: true, maxUnknown: false, nullCount: 0, nanCount: null, isConstant: null },
+            { zone: 1, rowStart: 103, rowEnd: 180, min: "provider", minExact: true, max: "provider", maxExact: true, maxUnknown: false, nullCount: 0, nanCount: null, isConstant: null },
+            { zone: 2, rowStart: 180, rowEnd: 280, min: "model_provider", minExact: true, max: "model_provider", maxExact: true, maxUnknown: false, nullCount: 0, nanCount: null, isConstant: null },
+          ],
+        },
+      ],
+    ],
+  ]);
+  const ranges = evaluateZonePredicate(meta, zoneMaps, {
+    op: "and",
+    predicates: [
+      { op: "eq", column: "row_kind", value: "request_hour" },
+      { op: "eq", column: "dimension_mask", value: "model_provider" },
+    ],
+  });
+  assert.deepEqual(ranges, [{ start: 180, end: 280 }]);
 });
 
 test("openHttpVortexRangeReader forwards AbortSignal and stops on abort", async () => {

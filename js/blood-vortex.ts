@@ -196,6 +196,7 @@ export type VortexZoneMapPlan = {
   zoneMapIndex: number;
   encoding: string;
   zoneLen: number;
+  rowOffset?: number;
   rowCount: number;
   zoneCount: number;
   logicalStats: boolean;
@@ -870,9 +871,132 @@ function collectPlanByteRanges(
   }
 }
 
+type TailPlanCache = {
+  fileLength: number;
+  meta?: VortexTailMetadata;
+  fullColPlans: Map<number, VortexChunkPlanItem[]>;
+  colZonePlans: Map<number, VortexZoneMapPlan[]>;
+};
+
+function sliceColumnPlan(
+  fullPlan: readonly VortexChunkPlanItem[],
+  rowStart: number,
+  rowEnd: number,
+): VortexChunkPlanItem[] {
+  if (rowStart >= rowEnd || fullPlan.length === 0) return [];
+  // Fast binary search when all items are flat (the common case for Vortex files)
+  let allFlat = true;
+  for (let i = 0; i < fullPlan.length; i++) {
+    if (fullPlan[i].kind !== "flat") {
+      allFlat = false;
+      break;
+    }
+  }
+  if (allFlat) {
+    const flat = fullPlan as readonly VortexFlatChunkPlan[];
+    let lo = 0;
+    let hi = flat.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (flat[mid].rowOffset + flat[mid].rows <= rowStart) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    const out: VortexChunkPlanItem[] = [];
+    for (let i = lo; i < flat.length; i++) {
+      const item = flat[i];
+      if (item.rowOffset >= rowEnd) break;
+      out.push(item);
+    }
+    return out;
+  }
+
+  const out: VortexChunkPlanItem[] = [];
+  for (const item of fullPlan) {
+    if (item.kind === "flat") {
+      if (item.rowOffset + item.rows > rowStart && item.rowOffset < rowEnd) {
+        out.push(item);
+      }
+    } else if (item.kind === "dict") {
+      const overlappingCodes: VortexFlatChunkPlan[] = [];
+      for (const c of item.codes) {
+        if (c.rowOffset + c.rows > rowStart && c.rowOffset < rowEnd) {
+          overlappingCodes.push(c);
+        }
+      }
+      if (overlappingCodes.length > 0) {
+        out.push({
+          kind: "dict",
+          codesPtype: item.codesPtype,
+          values: item.values,
+          codes: overlappingCodes,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Evaluates a `VortexZonePredicate` synchronously against pre-decoded column
+ * zone tables. Lets sessions cache decoded `VortexZoneTable`s across queries.
+ */
+export function evaluateZonePredicate(
+  tailMeta: VortexTailMetadata,
+  zoneMapsByCol: ReadonlyMap<number, readonly VortexZoneTable[]>,
+  predicate: VortexZonePredicate,
+): VortexRowRange[] {
+  if (tailMeta.rows <= 0) return [];
+  const colIndexByName = new Map<string, number>();
+  for (let i = 0; i < tailMeta.columns.length; i++) {
+    const name = tailMeta.columns[i].name;
+    if (!colIndexByName.has(name)) {
+      colIndexByName.set(name, i);
+    }
+  }
+  const makeFull = (): VortexRowRange[] => [{ start: 0, end: tailMeta.rows }];
+  const evaluate = (p: VortexZonePredicate): VortexRowRange[] => {
+    if ("predicates" in p) {
+      if (p.op === "and") {
+        let acc = makeFull();
+        for (const child of p.predicates) {
+          const sub = evaluate(child);
+          acc = intersectRowRanges(acc, sub);
+          if (acc.length === 0) return [];
+        }
+        return acc;
+      }
+      if (p.predicates.length === 0) return [];
+      let acc: VortexRowRange[] = [];
+      for (const child of p.predicates) {
+        const sub = evaluate(child);
+        acc = unionRowRanges(acc, sub);
+      }
+      return acc;
+    }
+    const colIdx = colIndexByName.get(p.column);
+    if (colIdx === undefined) return makeFull();
+    const tables = zoneMapsByCol.get(colIdx);
+    if (!tables || tables.length === 0) return makeFull();
+    let acc = makeFull();
+    for (const tbl of tables) {
+      const sub = pruneZoneTable(tbl, p);
+      acc = intersectRowRanges(acc, sub);
+      if (acc.length === 0) return [];
+    }
+    return acc;
+  };
+  return evaluate(predicate);
+}
+
 export class BloodVortexRuntime {
   readonly exports: BloodVortexExports;
   private readonly decoder = new TextDecoder("utf-8");
+  private readonly tailCaches = new WeakMap<Uint8Array, TailPlanCache>();
+  private pinnedTail: { tail: Uint8Array; ptr: number; allocLen: number; refs: number } | null =
+    null;
 
   constructor(instance: WebAssembly.Instance) {
     this.exports = instance.exports as unknown as BloodVortexExports;
@@ -891,9 +1015,86 @@ export class BloodVortexRuntime {
     return this.exports.vb_version() >>> 0;
   }
 
+  private getTailCache(tail: Uint8Array, fileLength: number): TailPlanCache {
+    const existing = this.tailCaches.get(tail);
+    if (existing && existing.fileLength === fileLength) return existing;
+    const fresh: TailPlanCache = {
+      fileLength,
+      fullColPlans: new Map(),
+      colZonePlans: new Map(),
+    };
+    this.tailCaches.set(tail, fresh);
+    return fresh;
+  }
+
+  private acquireTailPtr(tail: Uint8Array): { ptr: number; release: () => void } {
+    if (this.pinnedTail && this.pinnedTail.tail === tail) {
+      const slot = this.pinnedTail;
+      slot.refs += 1;
+      return {
+        ptr: slot.ptr,
+        release: () => {
+          slot.refs -= 1;
+          if (slot.refs === 0) {
+            if (this.pinnedTail === slot) this.pinnedTail = null;
+            this.exports.blood_free(slot.ptr, slot.allocLen);
+          }
+        },
+      };
+    }
+    const allocLen = Math.max(tail.length, 1);
+    const ptr = this.exports.blood_alloc(allocLen, 16) >>> 0;
+    if (!ptr) {
+      throw new Error(`blood-vortex WASM allocation failed (${allocLen} bytes)`);
+    }
+    new Uint8Array(this.exports.memory.buffer, ptr, tail.length).set(tail);
+    if (!this.pinnedTail) {
+      const slot = { tail, ptr, allocLen, refs: 1 };
+      this.pinnedTail = slot;
+      return {
+        ptr,
+        release: () => {
+          slot.refs -= 1;
+          if (slot.refs === 0) {
+            if (this.pinnedTail === slot) this.pinnedTail = null;
+            this.exports.blood_free(slot.ptr, slot.allocLen);
+          }
+        },
+      };
+    }
+    return {
+      ptr,
+      release: () => {
+        this.exports.blood_free(ptr, allocLen);
+      },
+    };
+  }
+
+  private withTailPtr<T>(tail: Uint8Array, fn: (tailPtr: number) => T): T {
+    const lease = this.acquireTailPtr(tail);
+    try {
+      return fn(lease.ptr);
+    } finally {
+      lease.release();
+    }
+  }
+
+  private async withTailPtrAsync<T>(
+    tail: Uint8Array,
+    fn: (tailPtr: number) => Promise<T>,
+  ): Promise<T> {
+    const lease = this.acquireTailPtr(tail);
+    try {
+      return await fn(lease.ptr);
+    } finally {
+      lease.release();
+    }
+  }
+
   inspectTail(tail: Uint8Array, fileLength: number): VortexTailMetadata {
-    return this.withAlloc(tail.length, 16, (tailPtr) => {
-      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+    const cache = this.getTailCache(tail, fileLength);
+    if (cache.meta) return cache.meta;
+    const meta = this.withTailPtr(tail, (tailPtr) => {
       let cap = INITIAL_PLAN_CAP;
       for (let attempt = 0; attempt < MAX_GROWTH_ATTEMPTS; attempt++) {
         const res = this.withAlloc(cap, 16, (outPtr) => {
@@ -914,6 +1115,8 @@ export class BloodVortexRuntime {
       }
       throw new Error("vb_inspect_tail exceeded maximum buffer capacity");
     });
+    cache.meta = meta;
+    return meta;
   }
 
   private withAlloc<T>(byteLen: number, align: number, fn: (ptr: number) => T): T {
@@ -927,26 +1130,6 @@ export class BloodVortexRuntime {
     }
     try {
       return fn(ptr);
-    } finally {
-      this.exports.blood_free(ptr, allocLen);
-    }
-  }
-
-  private async withAllocAsync<T>(
-    byteLen: number,
-    align: number,
-    fn: (ptr: number) => Promise<T>,
-  ): Promise<T> {
-    if (!Number.isSafeInteger(byteLen) || byteLen < 0) {
-      throw new RangeError(`Invalid WASM allocation size: ${byteLen}`);
-    }
-    const allocLen = Math.max(byteLen, 1);
-    const ptr = this.exports.blood_alloc(allocLen, align) >>> 0;
-    if (!ptr) {
-      throw new Error(`blood-vortex WASM allocation failed (${allocLen} bytes)`);
-    }
-    try {
-      return await fn(ptr);
     } finally {
       this.exports.blood_free(ptr, allocLen);
     }
@@ -1006,6 +1189,25 @@ export class BloodVortexRuntime {
     throw new Error("vb_plan_col_chunks exceeded maximum buffer capacity");
   }
 
+  private getFullColumnPlan(
+    tail: Uint8Array,
+    tailPtr: number,
+    fileLength: number,
+    colIdx: number,
+  ): VortexChunkPlanItem[] {
+    const cache = this.getTailCache(tail, fileLength);
+    let full = cache.fullColPlans.get(colIdx);
+    if (!full) {
+      const meta = cache.meta ?? this.inspectTail(tail, fileLength);
+      full =
+        meta.rows === 0
+          ? []
+          : this.planColumnChunksWithTailPtr(tailPtr, tail.length, fileLength, colIdx, 0, meta.rows);
+      cache.fullColPlans.set(colIdx, full);
+    }
+    return full;
+  }
+
   planColumnChunks(
     tail: Uint8Array,
     fileLength: number,
@@ -1016,16 +1218,14 @@ export class BloodVortexRuntime {
     assertValidRowRange(rowStart, rowEnd);
     if (rowStart === rowEnd) return [];
 
-    return this.withAlloc(tail.length, 16, (tailPtr) => {
-      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
-      return this.planColumnChunksWithTailPtr(
-        tailPtr,
-        tail.length,
-        fileLength,
-        colIdx,
-        rowStart,
-        rowEnd,
-      );
+    const cache = this.getTailCache(tail, fileLength);
+    const cachedFull = cache.fullColPlans.get(colIdx);
+    if (cachedFull) {
+      return sliceColumnPlan(cachedFull, rowStart, rowEnd);
+    }
+    return this.withTailPtr(tail, (tailPtr) => {
+      const full = this.getFullColumnPlan(tail, tailPtr, fileLength, colIdx);
+      return sliceColumnPlan(full, rowStart, rowEnd);
     });
   }
 
@@ -1057,12 +1257,29 @@ export class BloodVortexRuntime {
     throw new Error("vb_plan_col_zones exceeded maximum buffer capacity");
   }
 
+  private getCachedColumnZones(
+    tail: Uint8Array,
+    tailPtr: number,
+    fileLength: number,
+    colIdx: number,
+  ): VortexZoneMapPlan[] {
+    const cache = this.getTailCache(tail, fileLength);
+    let plans = cache.colZonePlans.get(colIdx);
+    if (!plans) {
+      plans = this.planColumnZonesWithTailPtr(tailPtr, tail.length, fileLength, colIdx);
+      cache.colZonePlans.set(colIdx, plans);
+    }
+    return plans;
+  }
+
   planColumnZones(tail: Uint8Array, fileLength: number, colIdx: number): VortexZoneMapPlan[] {
     assertValidTail(tail, fileLength);
-    return this.withAlloc(tail.length, 16, (tailPtr) => {
-      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
-      return this.planColumnZonesWithTailPtr(tailPtr, tail.length, fileLength, colIdx);
-    });
+    const cache = this.getTailCache(tail, fileLength);
+    const cached = cache.colZonePlans.get(colIdx);
+    if (cached) return cached;
+    return this.withTailPtr(tail, (tailPtr) =>
+      this.getCachedColumnZones(tail, tailPtr, fileLength, colIdx),
+    );
   }
 
   private decodeZoneMapChunkWithTailPtr(
@@ -1156,20 +1373,13 @@ export class BloodVortexRuntime {
     const uniqueCols = Array.from(new Set(colIndices));
     if (uniqueCols.length === 0) return new Map();
 
-    return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
-      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
-
+    return this.withTailPtrAsync(tail, async (tailPtr) => {
       const plansByCol = new Map<number, VortexZoneMapPlan[]>();
       const missingSeen = new Set<string>();
       const missingRanges: { offset: number; length: number }[] = [];
 
       for (const colIdx of uniqueCols) {
-        const plans = this.planColumnZonesWithTailPtr(
-          tailPtr,
-          tail.length,
-          reader.byteLength,
-          colIdx,
-        );
+        const plans = this.getCachedColumnZones(tail, tailPtr, reader.byteLength, colIdx);
         plansByCol.set(colIdx, plans);
         for (const plan of plans) {
           for (const ch of plan.chunks) {
@@ -1221,6 +1431,40 @@ export class BloodVortexRuntime {
             tables.push(merged);
           }
         }
+        // Coalesce chunk-partitioned zoned plans (vortex.chunked of vortex.zoned)
+        // whose [rowOffset, rowOffset + rowCount) form a contiguous partition into
+        // one unified ZoneTable so evaluateZonePredicate unions their exact ranges.
+        if (plans.length > 1 && tables.length === plans.length) {
+          let expectedOff = 0;
+          let isPartition = true;
+          for (const p of plans) {
+            const ro = p.rowOffset ?? 0;
+            if (ro !== expectedOff) {
+              isPartition = false;
+              break;
+            }
+            expectedOff += p.rowCount;
+          }
+          if (isPartition && expectedOff > 0) {
+            const combinedEntries: VortexZoneEntry[] = [];
+            let zSeq = 0;
+            for (const tbl of tables) {
+              for (const e of tbl.entries) {
+                combinedEntries.push({ ...e, zone: zSeq++ });
+              }
+            }
+            const first = tables[0];
+            result.set(colIdx, [
+              {
+                ...first,
+                zoneLen: 0,
+                rowCount: expectedOff,
+                entries: combinedEntries,
+              },
+            ]);
+            continue;
+          }
+        }
         result.set(colIdx, tables);
       }
       return result;
@@ -1252,45 +1496,7 @@ export class BloodVortexRuntime {
     }
 
     const zoneMapsByCol = await this.readColumnsZoneMaps(reader, tail, refColIndices);
-    const makeFull = (): VortexRowRange[] => [{ start: 0, end: tailMeta.rows }];
-
-    const evaluate = (p: VortexZonePredicate): VortexRowRange[] => {
-      if ("predicates" in p) {
-        if (p.op === "and") {
-          let acc = makeFull();
-          for (const child of p.predicates) {
-            const sub = evaluate(child);
-            acc = intersectRowRanges(acc, sub);
-            if (acc.length === 0) return [];
-          }
-          return acc;
-        }
-        if (p.predicates.length === 0) return [];
-        let acc: VortexRowRange[] = [];
-        for (const child of p.predicates) {
-          const sub = evaluate(child);
-          acc = unionRowRanges(acc, sub);
-        }
-        return acc;
-      }
-      const colIdx = colIndexByName.get(p.column);
-      if (colIdx === undefined) {
-        return makeFull();
-      }
-      const tables = zoneMapsByCol.get(colIdx);
-      if (!tables || tables.length === 0) {
-        return makeFull();
-      }
-      let acc = makeFull();
-      for (const tbl of tables) {
-        const sub = pruneZoneTable(tbl, p);
-        acc = intersectRowRanges(acc, sub);
-        if (acc.length === 0) return [];
-      }
-      return acc;
-    };
-
-    return evaluate(predicate);
+    return evaluateZonePredicate(tailMeta, zoneMapsByCol, predicate);
   }
 
   private decodeFlatI64(
@@ -1556,16 +1762,9 @@ export class BloodVortexRuntime {
   ): Promise<VortexI64Chunk[]> {
     assertValidRowRange(rowStart, rowEnd);
     if (rowStart === rowEnd) return [];
-    return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
-      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
-      const plan = this.planColumnChunksWithTailPtr(
-        tailPtr,
-        tail.length,
-        reader.byteLength,
-        colIdx,
-        rowStart,
-        rowEnd,
-      );
+    return this.withTailPtrAsync(tail, async (tailPtr) => {
+      const full = this.getFullColumnPlan(tail, tailPtr, reader.byteLength, colIdx);
+      const plan = sliceColumnPlan(full, rowStart, rowEnd);
       const chunks: VortexI64Chunk[] = [];
       await this.decodeI64PlanItems(
         reader,
@@ -1589,18 +1788,11 @@ export class BloodVortexRuntime {
   ): Promise<VortexI64Chunk[]> {
     const norm = normalizeRowRanges(ranges);
     if (norm.length === 0) return [];
-    return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
-      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+    return this.withTailPtrAsync(tail, async (tailPtr) => {
+      const full = this.getFullColumnPlan(tail, tailPtr, reader.byteLength, colIdx);
       const planned = norm.map((r) => ({
         range: r,
-        plan: this.planColumnChunksWithTailPtr(
-          tailPtr,
-          tail.length,
-          reader.byteLength,
-          colIdx,
-          r.start,
-          r.end,
-        ),
+        plan: sliceColumnPlan(full, r.start, r.end),
       }));
       if (reader instanceof CoalescingRangeReader) {
         const seen = new Set<string>();
@@ -1782,16 +1974,9 @@ export class BloodVortexRuntime {
   ): Promise<VortexBoolChunk[]> {
     assertValidRowRange(rowStart, rowEnd);
     if (rowStart === rowEnd) return [];
-    return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
-      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
-      const plan = this.planColumnChunksWithTailPtr(
-        tailPtr,
-        tail.length,
-        reader.byteLength,
-        colIdx,
-        rowStart,
-        rowEnd,
-      );
+    return this.withTailPtrAsync(tail, async (tailPtr) => {
+      const full = this.getFullColumnPlan(tail, tailPtr, reader.byteLength, colIdx);
+      const plan = sliceColumnPlan(full, rowStart, rowEnd);
       const chunks: VortexBoolChunk[] = [];
       await this.decodeBoolPlanItems(
         reader,
@@ -1815,18 +2000,11 @@ export class BloodVortexRuntime {
   ): Promise<VortexBoolChunk[]> {
     const norm = normalizeRowRanges(ranges);
     if (norm.length === 0) return [];
-    return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
-      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+    return this.withTailPtrAsync(tail, async (tailPtr) => {
+      const full = this.getFullColumnPlan(tail, tailPtr, reader.byteLength, colIdx);
       const planned = norm.map((r) => ({
         range: r,
-        plan: this.planColumnChunksWithTailPtr(
-          tailPtr,
-          tail.length,
-          reader.byteLength,
-          colIdx,
-          r.start,
-          r.end,
-        ),
+        plan: sliceColumnPlan(full, r.start, r.end),
       }));
       if (reader instanceof CoalescingRangeReader) {
         const seen = new Set<string>();
@@ -1953,16 +2131,9 @@ export class BloodVortexRuntime {
   ): Promise<void> {
     assertValidRowRange(rowStart, rowEnd);
     if (rowStart === rowEnd) return;
-    await this.withAllocAsync(tail.length, 16, async (tailPtr) => {
-      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
-      const plan = this.planColumnChunksWithTailPtr(
-        tailPtr,
-        tail.length,
-        reader.byteLength,
-        colIdx,
-        rowStart,
-        rowEnd,
-      );
+    await this.withTailPtrAsync(tail, async (tailPtr) => {
+      const full = this.getFullColumnPlan(tail, tailPtr, reader.byteLength, colIdx);
+      const plan = sliceColumnPlan(full, rowStart, rowEnd);
       await this.decodeDictStrPlanItems(
         reader,
         tailPtr,
@@ -1998,18 +2169,11 @@ export class BloodVortexRuntime {
   ): Promise<VortexDictStrChunk[]> {
     const norm = normalizeRowRanges(ranges);
     if (norm.length === 0) return [];
-    return this.withAllocAsync(tail.length, 16, async (tailPtr) => {
-      new Uint8Array(this.exports.memory.buffer, tailPtr, tail.length).set(tail);
+    return this.withTailPtrAsync(tail, async (tailPtr) => {
+      const full = this.getFullColumnPlan(tail, tailPtr, reader.byteLength, colIdx);
       const planned = norm.map((r) => ({
         range: r,
-        plan: this.planColumnChunksWithTailPtr(
-          tailPtr,
-          tail.length,
-          reader.byteLength,
-          colIdx,
-          r.start,
-          r.end,
-        ),
+        plan: sliceColumnPlan(full, r.start, r.end),
       }));
       if (reader instanceof CoalescingRangeReader) {
         const seen = new Set<string>();
