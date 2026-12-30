@@ -1027,6 +1027,15 @@ export class BloodVortexRuntime {
     return fresh;
   }
 
+  private safeFree(ptr: number, len: number): void {
+    try {
+      this.exports.blood_free(ptr, len);
+    } catch {
+      // Blood 0.0.27+ retires a wasm32 instance after a trap; avoid masking the
+      // original WebAssembly.RuntimeError when cleaning up in `finally`.
+    }
+  }
+
   private acquireTailPtr(tail: Uint8Array): { ptr: number; release: () => void } {
     if (this.pinnedTail && this.pinnedTail.tail === tail) {
       const slot = this.pinnedTail;
@@ -1037,7 +1046,7 @@ export class BloodVortexRuntime {
           slot.refs -= 1;
           if (slot.refs === 0) {
             if (this.pinnedTail === slot) this.pinnedTail = null;
-            this.exports.blood_free(slot.ptr, slot.allocLen);
+            this.safeFree(slot.ptr, slot.allocLen);
           }
         },
       };
@@ -1057,7 +1066,7 @@ export class BloodVortexRuntime {
           slot.refs -= 1;
           if (slot.refs === 0) {
             if (this.pinnedTail === slot) this.pinnedTail = null;
-            this.exports.blood_free(slot.ptr, slot.allocLen);
+            this.safeFree(slot.ptr, slot.allocLen);
           }
         },
       };
@@ -1065,7 +1074,7 @@ export class BloodVortexRuntime {
     return {
       ptr,
       release: () => {
-        this.exports.blood_free(ptr, allocLen);
+        this.safeFree(ptr, allocLen);
       },
     };
   }
@@ -1131,7 +1140,7 @@ export class BloodVortexRuntime {
     try {
       return fn(ptr);
     } finally {
-      this.exports.blood_free(ptr, allocLen);
+      this.safeFree(ptr, allocLen);
     }
   }
 

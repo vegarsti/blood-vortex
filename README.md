@@ -2,11 +2,11 @@
 
 A standalone, zero-dependency [Vortex](https://vortex.dev/) v1 columnar file reader and streaming writer written in [Blood](https://blood-lang.org/), compiling to native code and a freestanding **~166 KB gzipped** `wasm32-unknown-unknown` module with zero host imports.
 
-> **Experimental:** [Blood](https://github.com/anomalyco/blood) is early pre-alpha (`v0.0.25`) and this is an experimental port. Expect rough edges and breaking changes.
+> **Experimental:** [Blood](https://github.com/anomalyco/blood) is early pre-alpha (`v0.0.28`) and this is an experimental port. Expect rough edges and breaking changes.
 
 ## Why?
 
-- **Tiny browser/edge WASM bundle:** Compiles to ~482 KB raw (~166 KB gzipped) with SIMD128 enabled, full Zstd + trained-dictionary decompression via Blood's `std.compress.zstd`, and pure-Blood Pcodec (`vortex.pco`) decompression for `VortexWriteOptions.compact()` files.
+- **Tiny browser/edge WASM bundle:** Compiles to ~467 KB raw (~165 KB gzipped) with SIMD128 enabled, full Zstd + trained-dictionary decompression via Blood's `std.compress.zstd`, and pure-Blood Pcodec (`vortex.pco`) decompression for `VortexWriteOptions.compact()` files.
 - **Sans-I/O Range API + `zones_0` predicate pushdown:** Designed for lazy HTTP Range reads against object storage (S3/R2) without loading multi-hundred-MB `.vortex` files into memory. Includes zone-map pruning (`vortex.zoned`, `vortex.zoned.v2`, `vortex.stats`), ETag pinning (`If-Match`), and byte-range coalescing (`CoalescingRangeReader`).
 - **Zero external dependencies:** Hand-written zero-copy FlatBuffers reader/builder and minimal Protobuf wire codec in Blood.
 
@@ -92,7 +92,7 @@ A standalone, zero-dependency [Vortex](https://vortex.dev/) v1 columnar file rea
 
 ## Building & testing
 
-Requires [Blood](https://blood-lang.org/) (`v0.0.25+`), and `clang` + `wasm-ld` (e.g. `brew install llvm lld` on macOS) for WebAssembly builds.
+Requires [Blood](https://blood-lang.org/) (`v0.0.28+`), and `clang` + `wasm-ld` (e.g. `brew install llvm lld` on macOS) for WebAssembly builds.
 
 ```sh
 # Native unit tests, type check, and linter
